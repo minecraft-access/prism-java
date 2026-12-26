@@ -98,8 +98,17 @@ class PrismTest {
     void testBackendAcquireAndCreate() {
         try (Context ctx = new Context()) {
             boolean testedAtLeastOne = false;
+            boolean hasAutoSelectableBackend = false;
             for (BackendId id : ctx.getBackends()) {
-                try (Backend backend = ctx.create(id)) {
+                Backend backend;
+                try {
+                    backend = ctx.create(id);
+                } catch (PrismException ignored) {
+                    // System backends may fail to initialize on headless runners (e.g. UIA
+                    // returns InvalidParam without a process window; SAPI may return NoVoices).
+                    continue;
+                }
+                try (backend) {
                     assertThat(backend.getName()).isNotBlank();
                     BackendFeatures features = backend.getFeatures();
                     assertThat(features).isNotNull();
@@ -122,16 +131,21 @@ class PrismTest {
                         }
                     }
                     testedAtLeastOne = true;
-                    break;
-                } catch (PrismException.BackendNotAvailable ignored) {
-                    // Backend is registered but not active/installed on this system
+                    if (!features.requiresExplicitSelection()) {
+                        hasAutoSelectableBackend = true;
+                        break;
+                    }
                 }
             }
 
-            if (testedAtLeastOne) {
+            assertThat(testedAtLeastOne).isTrue();
+            if (hasAutoSelectableBackend) {
                 try (Backend best = ctx.createBest()) {
                     assertThat(best.getName()).isNotBlank();
                 }
+            } else {
+                assertThatThrownBy(ctx::createBest)
+                        .isInstanceOf(PrismException.BackendNotAvailable.class);
             }
         }
     }
@@ -139,8 +153,16 @@ class PrismTest {
     @Test
     void testSpeakToMemoryIfSupported() {
         try (Context ctx = new Context()) {
+            boolean tested = false;
             for (BackendId id : ctx.getBackends()) {
-                try (Backend backend = ctx.create(id)) {
+                Backend backend;
+                try {
+                    backend = ctx.create(id);
+                } catch (PrismException ignored) {
+                    // Backend unavailable or unusable in this environment
+                    continue;
+                }
+                try (backend) {
                     BackendFeatures features = backend.getFeatures();
                     if (features.supportsSpeakToMemory()) {
                         AtomicBoolean received = new AtomicBoolean(false);
@@ -161,12 +183,13 @@ class PrismTest {
                         assertThat(buffered.channels()).isGreaterThan(0);
                         assertThat(buffered.sampleRate()).isGreaterThan(0);
                         assertThat(buffered.frameCount()).isEqualTo(buffered.samples().length / buffered.channels());
+                        tested = true;
                         break;
                     }
-                } catch (PrismException.BackendNotAvailable ignored) {
-                    // Backend not installed
                 }
             }
+            // No Speech always supports speakToMemory on every platform.
+            assertThat(tested).isTrue();
         }
     }
 
@@ -322,9 +345,11 @@ class PrismTest {
 
         // Baseline callback runs on the Java dispatcher thread (off the C++ poll thread)
         // and may safely invoke ctx.close() without deadlocking.
+        CountDownLatch readyToClose = new CountDownLatch(1);
         CountDownLatch baselineDone = new CountDownLatch(1);
         AtomicReference<String> callbackThreadName = new AtomicReference<>();
         AtomicReference<Context> ctxRef = new AtomicReference<>();
+        AtomicReference<Throwable> callbackError = new AtomicReference<>();
         AtomicInteger availabilityEvents = new AtomicInteger(0);
 
         Context ctx = Context.builder()
@@ -334,12 +359,17 @@ class PrismTest {
                 .withAutoPowerManage(false)
                 .withAvailabilityListener((backend, name, available) -> availabilityEvents.incrementAndGet())
                 .withBaselineCallback(() -> {
-                    callbackThreadName.set(Thread.currentThread().getName());
-                    Context c = ctxRef.get();
-                    if (c != null) {
-                        c.close();
+                    try {
+                        callbackThreadName.set(Thread.currentThread().getName());
+                        if (!readyToClose.await(5, TimeUnit.SECONDS)) {
+                            throw new AssertionError("Timed out waiting for test thread to publish ctx");
+                        }
+                        ctxRef.get().close();
+                    } catch (Throwable t) {
+                        callbackError.set(t);
+                    } finally {
+                        baselineDone.countDown();
                     }
-                    baselineDone.countDown();
                 })
                 .build();
         ctxRef.set(ctx);
@@ -347,10 +377,13 @@ class PrismTest {
         try {
             ctx.pauseAvailabilityPolling();
             ctx.resumeAvailabilityPolling();
+            readyToClose.countDown();
             assertThat(baselineDone.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(callbackError.get()).isNull();
             assertThat(callbackThreadName.get()).isEqualTo("prism-availability-dispatch");
             assertThat(ctx.isClosed()).isTrue();
         } finally {
+            readyToClose.countDown();
             ctx.close();
         }
     }
