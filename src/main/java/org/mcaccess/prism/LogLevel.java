@@ -2,6 +2,11 @@ package org.mcaccess.prism;
 
 import org.mcaccess.prism.natives.prism_h;
 
+import java.util.Arrays;
+import java.util.Map;
+import java.util.function.Function;
+import java.util.stream.Collectors;
+
 /**
  * Severity levels for PRISM internal and diagnostic logging.
  */
@@ -18,6 +23,9 @@ public enum LogLevel {
     ERROR(prism_h.PRISM_LOG_LEVEL_ERROR()),
     /** Disables all log output. */
     NONE(prism_h.PRISM_LOG_LEVEL_NONE());
+
+    private static final Map<Integer, LogLevel> BY_LEVEL = Arrays.stream(values())
+            .collect(Collectors.toUnmodifiableMap(LogLevel::getLevel, Function.identity()));
 
     private final int level;
 
@@ -41,13 +49,6 @@ public enum LogLevel {
      * @return matching {@link LogLevel}, or {@link #NONE} if out of range
      */
     public static LogLevel fromLevel(int level) {
-        return switch (level) {
-            case 0 -> TRACE;
-            case 1 -> DEBUG;
-            case 2 -> INFO;
-            case 3 -> WARN;
-            case 4 -> ERROR;
-            default -> NONE;
-        };
+        return BY_LEVEL.getOrDefault(level, NONE);
     }
 }

@@ -1,14 +1,41 @@
 package org.mcaccess.prism;
 
-import org.mcaccess.prism.natives.NativeLoader;
 import org.mcaccess.prism.natives.prism_h;
 
 import java.lang.foreign.MemorySegment;
+import java.util.Map;
+import java.util.function.Function;
 
 /**
  * Base runtime exception for errors returned by the PRISM library.
  */
 public sealed class PrismException extends RuntimeException {
+    private static final Map<Integer, Function<String, PrismException>> ERROR_FACTORIES = Map.ofEntries(
+            Map.entry(prism_h.PRISM_ERROR_NOT_INITIALIZED(), NotInitialized::new),
+            Map.entry(prism_h.PRISM_ERROR_INVALID_PARAM(), InvalidParam::new),
+            Map.entry(prism_h.PRISM_ERROR_NOT_IMPLEMENTED(), NotImplemented::new),
+            Map.entry(prism_h.PRISM_ERROR_NO_VOICES(), NoVoices::new),
+            Map.entry(prism_h.PRISM_ERROR_VOICE_NOT_FOUND(), VoiceNotFound::new),
+            Map.entry(prism_h.PRISM_ERROR_SPEAK_FAILURE(), SpeakFailure::new),
+            Map.entry(prism_h.PRISM_ERROR_MEMORY_FAILURE(), MemoryFailure::new),
+            Map.entry(prism_h.PRISM_ERROR_RANGE_OUT_OF_BOUNDS(), RangeOutOfBounds::new),
+            Map.entry(prism_h.PRISM_ERROR_INTERNAL(), Internal::new),
+            Map.entry(prism_h.PRISM_ERROR_NOT_SPEAKING(), NotSpeaking::new),
+            Map.entry(prism_h.PRISM_ERROR_NOT_PAUSED(), NotPaused::new),
+            Map.entry(prism_h.PRISM_ERROR_ALREADY_PAUSED(), AlreadyPaused::new),
+            Map.entry(prism_h.PRISM_ERROR_INVALID_UTF8(), InvalidUtf8::new),
+            Map.entry(prism_h.PRISM_ERROR_INVALID_OPERATION(), InvalidOperation::new),
+            Map.entry(prism_h.PRISM_ERROR_ALREADY_INITIALIZED(), AlreadyInitialized::new),
+            Map.entry(prism_h.PRISM_ERROR_BACKEND_NOT_AVAILABLE(), BackendNotAvailable::new),
+            Map.entry(prism_h.PRISM_ERROR_UNKNOWN(), Unknown::new),
+            Map.entry(prism_h.PRISM_ERROR_INVALID_AUDIO_FORMAT(), InvalidAudioFormat::new),
+            Map.entry(prism_h.PRISM_ERROR_INTERNAL_BACKEND_LIMIT_EXCEEDED(), InternalBackendLimitExceeded::new),
+            Map.entry(prism_h.PRISM_ERROR_BACKEND_ENTERED_UNDEFINED_STATE(), BackendEnteredUndefinedState::new),
+            Map.entry(prism_h.PRISM_ERROR_LIBRARY_LOAD_FAILED(), LibraryLoadFailed::new),
+            Map.entry(prism_h.PRISM_ERROR_LIBRARY_INVALID(), LibraryInvalid::new),
+            Map.entry(prism_h.PRISM_ERROR_INCOMPATIBLE_ABI(), IncompatibleAbi::new)
+    );
+
     /** Numeric PRISM error code. */
     private final int code;
 
@@ -50,39 +77,18 @@ public sealed class PrismException extends RuntimeException {
         if (result == prism_h.PRISM_OK()) {
             return;
         }
-        NativeLoader.load();
+        NativeUtils.ensureLoaded();
         MemorySegment msgPtr = prism_h.prism_error_string(result);
-        String message = Backend.readCString(msgPtr);
+        String message = NativeUtils.readCString(msgPtr);
         if (message.isEmpty()) {
             message = "Unknown PRISM error (code " + result + ")";
         }
 
-        throw switch (result) {
-            case 1 -> new NotInitialized(message);
-            case 2 -> new InvalidParam(message);
-            case 3 -> new NotImplemented(message);
-            case 4 -> new NoVoices(message);
-            case 5 -> new VoiceNotFound(message);
-            case 6 -> new SpeakFailure(message);
-            case 7 -> new MemoryFailure(message);
-            case 8 -> new RangeOutOfBounds(message);
-            case 9 -> new Internal(message);
-            case 10 -> new NotSpeaking(message);
-            case 11 -> new NotPaused(message);
-            case 12 -> new AlreadyPaused(message);
-            case 13 -> new InvalidUtf8(message);
-            case 14 -> new InvalidOperation(message);
-            case 15 -> new AlreadyInitialized(message);
-            case 16 -> new BackendNotAvailable(message);
-            case 17 -> new Unknown(message);
-            case 18 -> new InvalidAudioFormat(message);
-            case 19 -> new InternalBackendLimitExceeded(message);
-            case 20 -> new BackendEnteredUndefinedState(message);
-            case 21 -> new LibraryLoadFailed(message);
-            case 22 -> new LibraryInvalid(message);
-            case 23 -> new IncompatibleAbi(message);
-            default -> new PrismException(message, result);
-        };
+        Function<String, PrismException> factory = ERROR_FACTORIES.get(result);
+        if (factory != null) {
+            throw factory.apply(message);
+        }
+        throw new PrismException(message, result);
     }
 
     /**

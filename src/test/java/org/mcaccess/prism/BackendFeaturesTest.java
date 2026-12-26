@@ -9,6 +9,7 @@ class BackendFeaturesTest {
     @Test
     void testEmptyFeatures() {
         BackendFeatures features = BackendFeatures.fromBits(0L);
+        assertThat(features).isSameAs(BackendFeatures.EMPTY);
         assertThat(features.isSupportedAtRuntime()).isFalse();
         assertThat(features.supportsSpeak()).isFalse();
         assertThat(features.supportsSpeakToMemory()).isFalse();
@@ -37,17 +38,19 @@ class BackendFeaturesTest {
         assertThat(features.performsSilenceTrimmingOnSpeakToMemory()).isFalse();
         assertThat(features.supportsSpeakSsml()).isFalse();
         assertThat(features.supportsSpeakToMemorySsml()).isFalse();
+        assertThat(features.isScreenReader()).isFalse();
+        assertThat(features.isSpeechEngine()).isFalse();
+        assertThat(features.requiresExplicitSelection()).isFalse();
         assertThat(features.toBits()).isEqualTo(0L);
     }
 
     @Test
-    void testIndividualFeatureBits() {
-        BackendFeatures features = BackendFeatures.fromBits(
-                BackendFeatures.BIT_IS_SUPPORTED_AT_RUNTIME |
-                BackendFeatures.BIT_SUPPORTS_SPEAK |
-                BackendFeatures.BIT_SUPPORTS_SET_VOLUME |
-                BackendFeatures.BIT_SUPPORTS_GET_VOLUME
-        );
+    void testIndividualFeatureBitsAndBuilders() {
+        BackendFeatures features = BackendFeatures.of(
+                BackendFeatures.BIT_IS_SUPPORTED_AT_RUNTIME,
+                BackendFeatures.BIT_SUPPORTS_SPEAK,
+                BackendFeatures.BIT_SUPPORTS_SET_VOLUME
+        ).with(BackendFeatures.BIT_SUPPORTS_GET_VOLUME);
 
         assertThat(features.isSupportedAtRuntime()).isTrue();
         assertThat(features.supportsSpeak()).isTrue();
@@ -55,23 +58,28 @@ class BackendFeaturesTest {
         assertThat(features.supportsGetVolume()).isTrue();
         assertThat(features.supportsBraille()).isFalse();
         assertThat(features.supportsStop()).isFalse();
+        assertThat(features.hasAll(BackendFeatures.BIT_SUPPORTS_SPEAK | BackendFeatures.BIT_SUPPORTS_SET_VOLUME)).isTrue();
+        assertThat(features.without(BackendFeatures.BIT_SUPPORTS_SET_VOLUME).supportsSetVolume()).isFalse();
 
-        long expectedBits = BackendFeatures.BIT_IS_SUPPORTED_AT_RUNTIME |
-                BackendFeatures.BIT_SUPPORTS_SPEAK |
-                BackendFeatures.BIT_SUPPORTS_SET_VOLUME |
-                BackendFeatures.BIT_SUPPORTS_GET_VOLUME;
+        long expectedBits = BackendFeatures.BIT_IS_SUPPORTED_AT_RUNTIME
+                | BackendFeatures.BIT_SUPPORTS_SPEAK
+                | BackendFeatures.BIT_SUPPORTS_SET_VOLUME
+                | BackendFeatures.BIT_SUPPORTS_GET_VOLUME;
 
         assertThat(features.toBits()).isEqualTo(expectedBits);
     }
 
     @Test
-    void testAllFeatureBitsRoundTrip() {
-        long allBits = (1L << 0) | (1L << 2) | (1L << 3) | (1L << 4) | (1L << 5) |
-                (1L << 6) | (1L << 7) | (1L << 8) | (1L << 9) | (1L << 10) |
-                (1L << 11) | (1L << 12) | (1L << 13) | (1L << 14) | (1L << 15) |
-                (1L << 16) | (1L << 17) | (1L << 18) | (1L << 19) | (1L << 20) |
-                (1L << 21) | (1L << 22) | (1L << 23) | (1L << 24) | (1L << 25) |
-                (1L << 26) | (1L << 27) | (1L << 28);
+    void testAllFeatureBitsRoundTripAndUnknownBitPreservation() {
+        long futureBit = 1L << 45;
+        long allBits = (1L << 0) | (1L << 2) | (1L << 3) | (1L << 4) | (1L << 5)
+                | (1L << 6) | (1L << 7) | (1L << 8) | (1L << 9) | (1L << 10)
+                | (1L << 11) | (1L << 12) | (1L << 13) | (1L << 14) | (1L << 15)
+                | (1L << 16) | (1L << 17) | (1L << 18) | (1L << 19) | (1L << 20)
+                | (1L << 21) | (1L << 22) | (1L << 23) | (1L << 24) | (1L << 25)
+                | (1L << 26) | (1L << 27) | (1L << 28)
+                | (1L << 56) | (1L << 57) | (1L << 58)
+                | futureBit;
 
         BackendFeatures features = BackendFeatures.fromBits(allBits);
         assertThat(features.isSupportedAtRuntime()).isTrue();
@@ -102,7 +110,27 @@ class BackendFeaturesTest {
         assertThat(features.performsSilenceTrimmingOnSpeakToMemory()).isTrue();
         assertThat(features.supportsSpeakSsml()).isTrue();
         assertThat(features.supportsSpeakToMemorySsml()).isTrue();
+        assertThat(features.isScreenReader()).isTrue();
+        assertThat(features.isSpeechEngine()).isTrue();
+        assertThat(features.requiresExplicitSelection()).isTrue();
+        assertThat(features.has(futureBit)).isTrue();
 
         assertThat(features.toBits()).isEqualTo(allBits);
+        assertThat(features.rawBits()).isEqualTo(allBits);
+    }
+
+    @Test
+    void testClassificationAndSelectionBits() {
+        BackendFeatures features = BackendFeatures.of(
+                BackendFeatures.BIT_IS_SCREEN_READER,
+                BackendFeatures.BIT_REQUIRES_EXPLICIT_SELECTION
+        );
+
+        assertThat(features.isScreenReader()).isTrue();
+        assertThat(features.isSpeechEngine()).isFalse();
+        assertThat(features.requiresExplicitSelection()).isTrue();
+        assertThat(features.toBits()).isEqualTo(
+                BackendFeatures.BIT_IS_SCREEN_READER | BackendFeatures.BIT_REQUIRES_EXPLICIT_SELECTION
+        );
     }
 }
