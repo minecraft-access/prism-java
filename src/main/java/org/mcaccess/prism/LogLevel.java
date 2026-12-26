@@ -1,7 +1,5 @@
 package org.mcaccess.prism;
 
-import org.mcaccess.prism.natives.prism_h;
-
 import java.util.Arrays;
 import java.util.Map;
 import java.util.function.Function;
@@ -12,17 +10,17 @@ import java.util.stream.Collectors;
  */
 public enum LogLevel {
     /** Verbose trace-level diagnostics. */
-    TRACE(prism_h.PRISM_LOG_LEVEL_TRACE()),
+    TRACE(0),
     /** Debug-level diagnostics. */
-    DEBUG(prism_h.PRISM_LOG_LEVEL_DEBUG()),
+    DEBUG(1),
     /** Informational messages. */
-    INFO(prism_h.PRISM_LOG_LEVEL_INFO()),
+    INFO(2),
     /** Warning messages. */
-    WARN(prism_h.PRISM_LOG_LEVEL_WARN()),
+    WARN(3),
     /** Error messages. */
-    ERROR(prism_h.PRISM_LOG_LEVEL_ERROR()),
+    ERROR(4),
     /** Disables all log output. */
-    NONE(prism_h.PRISM_LOG_LEVEL_NONE());
+    NONE(5);
 
     private static final Map<Integer, LogLevel> BY_LEVEL = Arrays.stream(values())
             .collect(Collectors.toUnmodifiableMap(LogLevel::getLevel, Function.identity()));

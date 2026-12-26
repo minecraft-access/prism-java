@@ -41,11 +41,11 @@ class BackendFeaturesTest {
         assertThat(features.isScreenReader()).isFalse();
         assertThat(features.isSpeechEngine()).isFalse();
         assertThat(features.requiresExplicitSelection()).isFalse();
-        assertThat(features.toBits()).isEqualTo(0L);
+        assertThat(features.bits()).isEqualTo(0L);
     }
 
     @Test
-    void testIndividualFeatureBitsAndBuilders() {
+    void testIndividualFeatureBitsAndMaskSemantics() {
         BackendFeatures features = BackendFeatures.of(
                 BackendFeatures.BIT_IS_SUPPORTED_AT_RUNTIME,
                 BackendFeatures.BIT_SUPPORTS_SPEAK,
@@ -58,7 +58,12 @@ class BackendFeaturesTest {
         assertThat(features.supportsGetVolume()).isTrue();
         assertThat(features.supportsBraille()).isFalse();
         assertThat(features.supportsStop()).isFalse();
-        assertThat(features.hasAll(BackendFeatures.BIT_SUPPORTS_SPEAK | BackendFeatures.BIT_SUPPORTS_SET_VOLUME)).isTrue();
+
+        // has() checks that ALL bits in the mask are set; hasAny() checks ANY bit.
+        assertThat(features.has(BackendFeatures.BIT_SUPPORTS_SPEAK | BackendFeatures.BIT_SUPPORTS_SET_VOLUME)).isTrue();
+        assertThat(features.has(BackendFeatures.BIT_SUPPORTS_SPEAK | BackendFeatures.BIT_SUPPORTS_BRAILLE)).isFalse();
+        assertThat(features.hasAny(BackendFeatures.BIT_SUPPORTS_SPEAK | BackendFeatures.BIT_SUPPORTS_BRAILLE)).isTrue();
+        assertThat(features.hasAny(BackendFeatures.BIT_SUPPORTS_BRAILLE | BackendFeatures.BIT_SUPPORTS_STOP)).isFalse();
         assertThat(features.without(BackendFeatures.BIT_SUPPORTS_SET_VOLUME).supportsSetVolume()).isFalse();
 
         long expectedBits = BackendFeatures.BIT_IS_SUPPORTED_AT_RUNTIME
@@ -66,7 +71,7 @@ class BackendFeaturesTest {
                 | BackendFeatures.BIT_SUPPORTS_SET_VOLUME
                 | BackendFeatures.BIT_SUPPORTS_GET_VOLUME;
 
-        assertThat(features.toBits()).isEqualTo(expectedBits);
+        assertThat(features.bits()).isEqualTo(expectedBits);
     }
 
     @Test
@@ -114,9 +119,7 @@ class BackendFeaturesTest {
         assertThat(features.isSpeechEngine()).isTrue();
         assertThat(features.requiresExplicitSelection()).isTrue();
         assertThat(features.has(futureBit)).isTrue();
-
-        assertThat(features.toBits()).isEqualTo(allBits);
-        assertThat(features.rawBits()).isEqualTo(allBits);
+        assertThat(features.bits()).isEqualTo(allBits);
     }
 
     @Test
@@ -129,7 +132,7 @@ class BackendFeaturesTest {
         assertThat(features.isScreenReader()).isTrue();
         assertThat(features.isSpeechEngine()).isFalse();
         assertThat(features.requiresExplicitSelection()).isTrue();
-        assertThat(features.toBits()).isEqualTo(
+        assertThat(features.bits()).isEqualTo(
                 BackendFeatures.BIT_IS_SCREEN_READER | BackendFeatures.BIT_REQUIRES_EXPLICIT_SELECTION
         );
     }

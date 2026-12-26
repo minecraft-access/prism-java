@@ -1,30 +1,40 @@
 package org.mcaccess.prism;
 
-import org.mcaccess.prism.natives.PrismAudioCallback;
-import org.mcaccess.prism.natives.prism_h;
+import org.mcaccess.prism.natives.PrismNative;
 
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
 import java.lang.ref.Cleaner;
+import java.lang.ref.Reference;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
- * Represents an active PRISM speech or screen reader backend instance.
+ * Represents an initialized PRISM speech or screen reader backend instance.
  * <p>
- * Individual backend instances are not thread-safe for concurrent speech or state operations
- * in the underlying native library; callers using the same {@code Backend} from multiple
- * threads must synchronize externally. Concurrent {@link #close()} calls are guarded against
- * in-flight native calls via an internal read/write lock, and unclosed instances are also
- * registered with a {@link Cleaner} safety net.
+ * {@code Backend} instances are owned independently of the {@link Context} that created or
+ * acquired them and remain valid even after that {@code Context} is closed. Callers should
+ * keep a reference and leave the backend open for as long as speech is expected to continue,
+ * and close it via {@link #close()} (or {@code try-with-resources}) when finished.
+ * <p>
+ * Operations on a single {@code Backend} object are serialized via an internal lock to prevent
+ * undefined behavior in the underlying non-thread-safe native backend. Note, however, that
+ * multiple {@code Backend} handles obtained via {@link Context#acquire(BackendId)},
+ * {@link Context#acquireBest()}, or {@link Context#get(BackendId)} share one underlying native
+ * instance; callers using distinct handles to the same shared backend concurrently from multiple
+ * threads must synchronize externally.
  */
 public final class Backend implements AutoCloseable {
-    private final Context owner;
     private final MemorySegment handle;
-    private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
+    private final ReentrantLock lock = new ReentrantLock();
     private final Cleaner.Cleanable cleanable;
     private volatile boolean closed = false;
 
@@ -39,30 +49,27 @@ public final class Backend implements AutoCloseable {
         @Override
         public void run() {
             if (freed.compareAndSet(false, true) && !NativeUtils.isNull(handle)) {
-                prism_h.prism_backend_free(handle);
+                PrismNative.prismBackendFree(handle);
             }
         }
     }
 
-    Backend(Context owner, MemorySegment handle, boolean alreadyInitialized) {
-        Objects.requireNonNull(owner, "Owning context must not be null");
+    Backend(MemorySegment handle, boolean alreadyInitialized) {
         if (NativeUtils.isNull(handle)) {
             throw new IllegalArgumentException("Backend handle must not be NULL");
         }
         NativeUtils.ensureLoaded();
 
         if (!alreadyInitialized) {
-            int res = prism_h.prism_backend_initialize(handle);
-            if (res != prism_h.PRISM_OK() && res != prism_h.PRISM_ERROR_ALREADY_INITIALIZED()) {
-                prism_h.prism_backend_free(handle);
+            int res = PrismNative.prismBackendInitialize(handle);
+            if (res != PrismError.OK.code() && res != PrismError.ALREADY_INITIALIZED.code()) {
+                PrismNative.prismBackendFree(handle);
                 PrismException.throwIfError(res);
             }
         }
 
-        this.owner = owner;
         this.handle = handle;
         this.cleanable = NativeUtils.CLEANER.register(this, new NativeState(handle));
-        this.owner.registerChild(this);
     }
 
     /**
@@ -71,29 +78,32 @@ public final class Backend implements AutoCloseable {
      * @return backend name
      */
     public String getName() {
-        lock.readLock().lock();
+        lock.lock();
         try {
             checkClosed();
-            MemorySegment namePtr = prism_h.prism_backend_name(handle);
+            MemorySegment namePtr = PrismNative.prismBackendName(handle);
             return NativeUtils.readCString(namePtr);
         } finally {
-            lock.readLock().unlock();
+            lock.unlock();
         }
     }
 
     /**
      * Gets the feature flags supported by this backend.
+     * <p>
+     * Note that querying features may perform lightweight runtime availability probes; callers
+     * should cache the result if only static capability flags are needed.
      *
      * @return backend features
      */
     public BackendFeatures getFeatures() {
-        lock.readLock().lock();
+        lock.lock();
         try {
             checkClosed();
-            long features = prism_h.prism_backend_get_features(handle);
+            long features = PrismNative.prismBackendGetFeatures(handle);
             return BackendFeatures.fromBits(features);
         } finally {
-            lock.readLock().unlock();
+            lock.unlock();
         }
     }
 
@@ -104,17 +114,17 @@ public final class Backend implements AutoCloseable {
      * @param interrupt whether to interrupt ongoing speech
      */
     public void speak(String text, boolean interrupt) {
-        NativeUtils.validateNonEmptyCString(text, "Text");
-        lock.readLock().lock();
+        lock.lock();
         try {
             checkClosed();
+            NativeUtils.validateNonEmptyCString(text, "Text");
             try (Arena arena = Arena.ofConfined()) {
                 MemorySegment textSeg = arena.allocateFrom(text);
-                int res = prism_h.prism_backend_speak(handle, textSeg, interrupt);
+                int res = PrismNative.prismBackendSpeak(handle, textSeg, interrupt);
                 PrismException.throwIfError(res);
             }
         } finally {
-            lock.readLock().unlock();
+            lock.unlock();
         }
     }
 
@@ -128,45 +138,55 @@ public final class Backend implements AutoCloseable {
     }
 
     /**
-     * Synthesizes text directly to memory PCM audio samples.
+     * Synthesizes text directly to memory PCM audio samples delivered incrementally to {@code callback}.
+     * <p>
+     * This method is synchronous and returns only after all audio has been delivered. The callback
+     * may be invoked from a native worker thread and must not call methods on this {@code Backend}.
      *
      * @param text     the text to synthesize
-     * @param callback consumer called with audio sample data
+     * @param callback consumer called with audio sample chunks
      */
     public void speakToMemory(String text, AudioCallback callback) {
-        NativeUtils.validateNonEmptyCString(text, "Text");
         Objects.requireNonNull(callback, "callback must not be null");
-
         AtomicReference<Throwable> callbackError = new AtomicReference<>();
-        lock.readLock().lock();
+
+        lock.lock();
         try {
             checkClosed();
-            // Audio callbacks may be invoked from a native worker thread, so use a shared arena.
-            try (Arena arena = Arena.ofShared()) {
-                MemorySegment textSeg = arena.allocateFrom(text);
+            NativeUtils.validateNonEmptyCString(text, "Text");
 
-                PrismAudioCallback.Function callbackFunc = (userdata, samplesPtr, sampleCount, channels, sampleRate) -> {
-                    if (callbackError.get() != null) {
-                        return;
-                    }
-                    try {
-                        int count = Math.toIntExact(sampleCount);
-                        float[] samples = new float[count];
-                        if (count > 0 && !NativeUtils.isNull(samplesPtr)) {
-                            long byteCount = (long) count * Float.BYTES;
-                            MemorySegment src = samplesPtr.byteSize() >= byteCount
-                                    ? samplesPtr
-                                    : samplesPtr.reinterpret(byteCount);
-                            MemorySegment.copy(src, ValueLayout.JAVA_FLOAT, 0, samples, 0, count);
-                        }
-                        callback.onAudioData(samples, Math.toIntExact(channels), Math.toIntExact(sampleRate));
-                    } catch (Throwable t) {
-                        callbackError.compareAndSet(null, t);
-                    }
-                };
+            // Use an automatic arena for the upcall stub so native worker threads can invoke it
+            // without incurring the JVM-wide handshake of closing a shared arena on every utterance.
+            Arena callbackArena = Arena.ofAuto();
+            try (Arena textArena = Arena.ofConfined()) {
+                MemorySegment textSeg = textArena.allocateFrom(text);
+                MemorySegment callbackStub = PrismNative.allocateAudioCallback(
+                        (userdata, samplesPtr, sampleCount, channels, sampleRate) -> {
+                            if (callbackError.get() != null) {
+                                return;
+                            }
+                            try {
+                                int count = Math.toIntExact(sampleCount);
+                                float[] samples = new float[count];
+                                if (count > 0 && !NativeUtils.isNull(samplesPtr)) {
+                                    long byteCount = (long) count * Float.BYTES;
+                                    MemorySegment src = samplesPtr.byteSize() >= byteCount
+                                            ? samplesPtr
+                                            : samplesPtr.reinterpret(byteCount);
+                                    MemorySegment.copy(src, ValueLayout.JAVA_FLOAT, 0, samples, 0, count);
+                                }
+                                callback.onAudioData(samples, Math.toIntExact(channels), Math.toIntExact(sampleRate));
+                            } catch (Throwable t) {
+                                callbackError.compareAndSet(null, t);
+                            }
+                        },
+                        callbackArena
+                );
 
-                MemorySegment callbackStub = PrismAudioCallback.allocate(callbackFunc, arena);
-                int res = prism_h.prism_backend_speak_to_memory(handle, textSeg, callbackStub, MemorySegment.NULL);
+                int res = PrismNative.prismBackendSpeakToMemory(handle, textSeg, callbackStub, MemorySegment.NULL);
+                Reference.reachabilityFence(callbackArena);
+                Reference.reachabilityFence(callbackStub);
+
                 Throwable error = callbackError.get();
                 if (error != null) {
                     switch (error) {
@@ -178,7 +198,43 @@ public final class Backend implements AutoCloseable {
                 PrismException.throwIfError(res);
             }
         } finally {
-            lock.readLock().unlock();
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Synthesizes text to memory and returns all accumulated PCM audio samples in an {@link AudioData} record.
+     *
+     * @param text the text to synthesize
+     * @return synthesized PCM audio buffer and format metadata
+     */
+    public AudioData speakToMemory(String text) {
+        List<float[]> chunks = new ArrayList<>();
+        AtomicInteger totalSamples = new AtomicInteger();
+        AtomicInteger channelsRef = new AtomicInteger();
+        AtomicInteger sampleRateRef = new AtomicInteger();
+        Object chunkLock = new Object();
+
+        speakToMemory(text, (samples, channels, sampleRate) -> {
+            synchronized (chunkLock) {
+                channelsRef.set(channels);
+                sampleRateRef.set(sampleRate);
+                if (samples.length > 0) {
+                    chunks.add(samples);
+                    totalSamples.addAndGet(samples.length);
+                }
+            }
+        });
+
+        synchronized (chunkLock) {
+            int total = totalSamples.get();
+            float[] combined = total == 0 ? new float[0] : new float[total];
+            int offset = 0;
+            for (float[] chunk : chunks) {
+                System.arraycopy(chunk, 0, combined, offset, chunk.length);
+                offset += chunk.length;
+            }
+            return new AudioData(combined, channelsRef.get(), sampleRateRef.get());
         }
     }
 
@@ -188,17 +244,17 @@ public final class Backend implements AutoCloseable {
      * @param text the text to display in Braille
      */
     public void braille(String text) {
-        NativeUtils.validateNonEmptyCString(text, "Text");
-        lock.readLock().lock();
+        lock.lock();
         try {
             checkClosed();
+            NativeUtils.validateNonEmptyCString(text, "Text");
             try (Arena arena = Arena.ofConfined()) {
                 MemorySegment textSeg = arena.allocateFrom(text);
-                int res = prism_h.prism_backend_braille(handle, textSeg);
+                int res = PrismNative.prismBackendBraille(handle, textSeg);
                 PrismException.throwIfError(res);
             }
         } finally {
-            lock.readLock().unlock();
+            lock.unlock();
         }
     }
 
@@ -209,17 +265,17 @@ public final class Backend implements AutoCloseable {
      * @param interrupt whether to interrupt ongoing speech
      */
     public void output(String text, boolean interrupt) {
-        NativeUtils.validateNonEmptyCString(text, "Text");
-        lock.readLock().lock();
+        lock.lock();
         try {
             checkClosed();
+            NativeUtils.validateNonEmptyCString(text, "Text");
             try (Arena arena = Arena.ofConfined()) {
                 MemorySegment textSeg = arena.allocateFrom(text);
-                int res = prism_h.prism_backend_output(handle, textSeg, interrupt);
+                int res = PrismNative.prismBackendOutput(handle, textSeg, interrupt);
                 PrismException.throwIfError(res);
             }
         } finally {
-            lock.readLock().unlock();
+            lock.unlock();
         }
     }
 
@@ -236,13 +292,13 @@ public final class Backend implements AutoCloseable {
      * Stops current speech output immediately.
      */
     public void stop() {
-        lock.readLock().lock();
+        lock.lock();
         try {
             checkClosed();
-            int res = prism_h.prism_backend_stop(handle);
+            int res = PrismNative.prismBackendStop(handle);
             PrismException.throwIfError(res);
         } finally {
-            lock.readLock().unlock();
+            lock.unlock();
         }
     }
 
@@ -250,13 +306,13 @@ public final class Backend implements AutoCloseable {
      * Pauses ongoing speech synthesis and playback.
      */
     public void pause() {
-        lock.readLock().lock();
+        lock.lock();
         try {
             checkClosed();
-            int res = prism_h.prism_backend_pause(handle);
+            int res = PrismNative.prismBackendPause(handle);
             PrismException.throwIfError(res);
         } finally {
-            lock.readLock().unlock();
+            lock.unlock();
         }
     }
 
@@ -264,13 +320,13 @@ public final class Backend implements AutoCloseable {
      * Resumes paused speech playback.
      */
     public void resume() {
-        lock.readLock().lock();
+        lock.lock();
         try {
             checkClosed();
-            int res = prism_h.prism_backend_resume(handle);
+            int res = PrismNative.prismBackendResume(handle);
             PrismException.throwIfError(res);
         } finally {
-            lock.readLock().unlock();
+            lock.unlock();
         }
     }
 
@@ -280,17 +336,17 @@ public final class Backend implements AutoCloseable {
      * @return {@code true} if speaking, {@code false} otherwise
      */
     public boolean isSpeaking() {
-        lock.readLock().lock();
+        lock.lock();
         try {
             checkClosed();
             try (Arena arena = Arena.ofConfined()) {
-                MemorySegment outSpeaking = arena.allocate(ValueLayout.JAVA_BOOLEAN);
-                int res = prism_h.prism_backend_is_speaking(handle, outSpeaking);
+                MemorySegment outSpeaking = arena.allocate(PrismNative.C_BOOL);
+                int res = PrismNative.prismBackendIsSpeaking(handle, outSpeaking);
                 PrismException.throwIfError(res);
-                return outSpeaking.get(ValueLayout.JAVA_BOOLEAN, 0);
+                return outSpeaking.get(PrismNative.C_BOOL, 0);
             }
         } finally {
-            lock.readLock().unlock();
+            lock.unlock();
         }
     }
 
@@ -300,16 +356,16 @@ public final class Backend implements AutoCloseable {
      * @param volume normalized volume level between 0.0 and 1.0
      */
     public void setVolume(float volume) {
-        if (!Float.isFinite(volume) || volume < 0.0f || volume > 1.0f) {
-            throw new PrismException.RangeOutOfBounds("Volume must be between 0.0 and 1.0");
-        }
-        lock.readLock().lock();
+        lock.lock();
         try {
             checkClosed();
-            int res = prism_h.prism_backend_set_volume(handle, volume);
+            if (!Float.isFinite(volume) || volume < 0.0f || volume > 1.0f) {
+                throw new PrismException.RangeOutOfBounds("Volume must be between 0.0 and 1.0");
+            }
+            int res = PrismNative.prismBackendSetVolume(handle, volume);
             PrismException.throwIfError(res);
         } finally {
-            lock.readLock().unlock();
+            lock.unlock();
         }
     }
 
@@ -319,17 +375,17 @@ public final class Backend implements AutoCloseable {
      * @return current normalized volume between 0.0 and 1.0
      */
     public float getVolume() {
-        lock.readLock().lock();
+        lock.lock();
         try {
             checkClosed();
             try (Arena arena = Arena.ofConfined()) {
-                MemorySegment outVolume = arena.allocate(ValueLayout.JAVA_FLOAT);
-                int res = prism_h.prism_backend_get_volume(handle, outVolume);
+                MemorySegment outVolume = arena.allocate(PrismNative.C_FLOAT);
+                int res = PrismNative.prismBackendGetVolume(handle, outVolume);
                 PrismException.throwIfError(res);
-                return outVolume.get(ValueLayout.JAVA_FLOAT, 0);
+                return outVolume.get(PrismNative.C_FLOAT, 0);
             }
         } finally {
-            lock.readLock().unlock();
+            lock.unlock();
         }
     }
 
@@ -339,16 +395,16 @@ public final class Backend implements AutoCloseable {
      * @param rate normalized speech rate between 0.0 and 1.0 (0.5 is normal rate)
      */
     public void setRate(float rate) {
-        if (!Float.isFinite(rate) || rate < 0.0f || rate > 1.0f) {
-            throw new PrismException.RangeOutOfBounds("Rate must be between 0.0 and 1.0");
-        }
-        lock.readLock().lock();
+        lock.lock();
         try {
             checkClosed();
-            int res = prism_h.prism_backend_set_rate(handle, rate);
+            if (!Float.isFinite(rate) || rate < 0.0f || rate > 1.0f) {
+                throw new PrismException.RangeOutOfBounds("Rate must be between 0.0 and 1.0");
+            }
+            int res = PrismNative.prismBackendSetRate(handle, rate);
             PrismException.throwIfError(res);
         } finally {
-            lock.readLock().unlock();
+            lock.unlock();
         }
     }
 
@@ -358,17 +414,17 @@ public final class Backend implements AutoCloseable {
      * @return current normalized speech rate between 0.0 and 1.0
      */
     public float getRate() {
-        lock.readLock().lock();
+        lock.lock();
         try {
             checkClosed();
             try (Arena arena = Arena.ofConfined()) {
-                MemorySegment outRate = arena.allocate(ValueLayout.JAVA_FLOAT);
-                int res = prism_h.prism_backend_get_rate(handle, outRate);
+                MemorySegment outRate = arena.allocate(PrismNative.C_FLOAT);
+                int res = PrismNative.prismBackendGetRate(handle, outRate);
                 PrismException.throwIfError(res);
-                return outRate.get(ValueLayout.JAVA_FLOAT, 0);
+                return outRate.get(PrismNative.C_FLOAT, 0);
             }
         } finally {
-            lock.readLock().unlock();
+            lock.unlock();
         }
     }
 
@@ -378,16 +434,16 @@ public final class Backend implements AutoCloseable {
      * @param pitch normalized speech pitch between 0.0 and 1.0 (0.5 is normal pitch)
      */
     public void setPitch(float pitch) {
-        if (!Float.isFinite(pitch) || pitch < 0.0f || pitch > 1.0f) {
-            throw new PrismException.RangeOutOfBounds("Pitch must be between 0.0 and 1.0");
-        }
-        lock.readLock().lock();
+        lock.lock();
         try {
             checkClosed();
-            int res = prism_h.prism_backend_set_pitch(handle, pitch);
+            if (!Float.isFinite(pitch) || pitch < 0.0f || pitch > 1.0f) {
+                throw new PrismException.RangeOutOfBounds("Pitch must be between 0.0 and 1.0");
+            }
+            int res = PrismNative.prismBackendSetPitch(handle, pitch);
             PrismException.throwIfError(res);
         } finally {
-            lock.readLock().unlock();
+            lock.unlock();
         }
     }
 
@@ -397,17 +453,17 @@ public final class Backend implements AutoCloseable {
      * @return current normalized speech pitch between 0.0 and 1.0
      */
     public float getPitch() {
-        lock.readLock().lock();
+        lock.lock();
         try {
             checkClosed();
             try (Arena arena = Arena.ofConfined()) {
-                MemorySegment outPitch = arena.allocate(ValueLayout.JAVA_FLOAT);
-                int res = prism_h.prism_backend_get_pitch(handle, outPitch);
+                MemorySegment outPitch = arena.allocate(PrismNative.C_FLOAT);
+                int res = PrismNative.prismBackendGetPitch(handle, outPitch);
                 PrismException.throwIfError(res);
-                return outPitch.get(ValueLayout.JAVA_FLOAT, 0);
+                return outPitch.get(PrismNative.C_FLOAT, 0);
             }
         } finally {
-            lock.readLock().unlock();
+            lock.unlock();
         }
     }
 
@@ -415,13 +471,13 @@ public final class Backend implements AutoCloseable {
      * Refreshes the list of available voices.
      */
     public void refreshVoices() {
-        lock.readLock().lock();
+        lock.lock();
         try {
             checkClosed();
-            int res = prism_h.prism_backend_refresh_voices(handle);
+            int res = PrismNative.prismBackendRefreshVoices(handle);
             PrismException.throwIfError(res);
         } finally {
-            lock.readLock().unlock();
+            lock.unlock();
         }
     }
 
@@ -431,17 +487,17 @@ public final class Backend implements AutoCloseable {
      * @return number of voices
      */
     public int getVoicesCount() {
-        lock.readLock().lock();
+        lock.lock();
         try {
             checkClosed();
             try (Arena arena = Arena.ofConfined()) {
-                MemorySegment outCount = arena.allocate(prism_h.C_LONG_LONG);
-                int res = prism_h.prism_backend_count_voices(handle, outCount);
+                MemorySegment outCount = arena.allocate(PrismNative.C_SIZE_T);
+                int res = PrismNative.prismBackendCountVoices(handle, outCount);
                 PrismException.throwIfError(res);
-                return Math.toIntExact(outCount.get(prism_h.C_LONG_LONG, 0));
+                return Math.toIntExact(PrismNative.readSizeT(outCount, 0));
             }
         } finally {
-            lock.readLock().unlock();
+            lock.unlock();
         }
     }
 
@@ -452,21 +508,19 @@ public final class Backend implements AutoCloseable {
      * @return voice name
      */
     public String getVoiceName(int voiceIndex) {
-        if (voiceIndex < 0) {
-            throw new PrismException.RangeOutOfBounds("Voice index must be non-negative: " + voiceIndex);
-        }
-        lock.readLock().lock();
+        lock.lock();
         try {
             checkClosed();
             try (Arena arena = Arena.ofConfined()) {
-                MemorySegment outName = arena.allocate(prism_h.C_POINTER);
-                int res = prism_h.prism_backend_get_voice_name(handle, voiceIndex, outName);
+                MemorySegment outName = arena.allocate(PrismNative.C_POINTER);
+                long nativeIndex = voiceIndex < 0 ? -1L : voiceIndex;
+                int res = PrismNative.prismBackendGetVoiceName(handle, nativeIndex, outName);
                 PrismException.throwIfError(res);
-                MemorySegment ptr = outName.get(prism_h.C_POINTER, 0);
+                MemorySegment ptr = outName.get(PrismNative.C_POINTER, 0);
                 return NativeUtils.readCString(ptr);
             }
         } finally {
-            lock.readLock().unlock();
+            lock.unlock();
         }
     }
 
@@ -477,21 +531,95 @@ public final class Backend implements AutoCloseable {
      * @return voice language code (e.g. "en-US")
      */
     public String getVoiceLanguage(int voiceIndex) {
-        if (voiceIndex < 0) {
-            throw new PrismException.RangeOutOfBounds("Voice index must be non-negative: " + voiceIndex);
-        }
-        lock.readLock().lock();
+        lock.lock();
         try {
             checkClosed();
             try (Arena arena = Arena.ofConfined()) {
-                MemorySegment outLang = arena.allocate(prism_h.C_POINTER);
-                int res = prism_h.prism_backend_get_voice_language(handle, voiceIndex, outLang);
+                MemorySegment outLang = arena.allocate(PrismNative.C_POINTER);
+                long nativeIndex = voiceIndex < 0 ? -1L : voiceIndex;
+                int res = PrismNative.prismBackendGetVoiceLanguage(handle, nativeIndex, outLang);
                 PrismException.throwIfError(res);
-                MemorySegment ptr = outLang.get(prism_h.C_POINTER, 0);
+                MemorySegment ptr = outLang.get(PrismNative.C_POINTER, 0);
                 return NativeUtils.readCString(ptr);
             }
         } finally {
-            lock.readLock().unlock();
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Enumerates all available voices on this backend.
+     *
+     * @return unmodifiable list of {@link Voice} descriptors
+     */
+    public List<Voice> getVoices() {
+        lock.lock();
+        try {
+            checkClosed();
+            int count = getVoicesCount();
+            List<Voice> voices = new ArrayList<>(count);
+            for (int i = 0; i < count; i++) {
+                voices.add(new Voice(i, getVoiceName(i), getVoiceLanguage(i)));
+            }
+            return List.copyOf(voices);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Finds the first voice whose name contains {@code pattern} (case-insensitive).
+     *
+     * @param pattern non-empty substring to match against voice names
+     * @return optional containing the first matching {@link Voice}
+     */
+    public Optional<Voice> findVoice(String pattern) {
+        Objects.requireNonNull(pattern, "pattern must not be null");
+        lock.lock();
+        try {
+            checkClosed();
+            if (pattern.isEmpty()) {
+                return Optional.empty();
+            }
+            String lower = pattern.toLowerCase(Locale.ROOT);
+            int count = getVoicesCount();
+            for (int i = 0; i < count; i++) {
+                String name = getVoiceName(i);
+                if (name.toLowerCase(Locale.ROOT).contains(lower)) {
+                    return Optional.of(new Voice(i, name, getVoiceLanguage(i)));
+                }
+            }
+            return Optional.empty();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Finds the first voice whose language tag starts with {@code languagePrefix} (case-insensitive).
+     *
+     * @param languagePrefix non-empty language prefix (e.g. {@code "en"} or {@code "en-US"})
+     * @return optional containing the first matching {@link Voice}
+     */
+    public Optional<Voice> findVoiceByLanguage(String languagePrefix) {
+        Objects.requireNonNull(languagePrefix, "languagePrefix must not be null");
+        lock.lock();
+        try {
+            checkClosed();
+            if (languagePrefix.isEmpty()) {
+                return Optional.empty();
+            }
+            String lower = languagePrefix.toLowerCase(Locale.ROOT);
+            int count = getVoicesCount();
+            for (int i = 0; i < count; i++) {
+                String lang = getVoiceLanguage(i);
+                if (lang.toLowerCase(Locale.ROOT).startsWith(lower)) {
+                    return Optional.of(new Voice(i, getVoiceName(i), lang));
+                }
+            }
+            return Optional.empty();
+        } finally {
+            lock.unlock();
         }
     }
 
@@ -501,16 +629,14 @@ public final class Backend implements AutoCloseable {
      * @param voiceIndex 0-based voice index
      */
     public void setVoice(int voiceIndex) {
-        if (voiceIndex < 0) {
-            throw new PrismException.RangeOutOfBounds("Voice index must be non-negative: " + voiceIndex);
-        }
-        lock.readLock().lock();
+        lock.lock();
         try {
             checkClosed();
-            int res = prism_h.prism_backend_set_voice(handle, voiceIndex);
+            long nativeIndex = voiceIndex < 0 ? -1L : voiceIndex;
+            int res = PrismNative.prismBackendSetVoice(handle, nativeIndex);
             PrismException.throwIfError(res);
         } finally {
-            lock.readLock().unlock();
+            lock.unlock();
         }
     }
 
@@ -520,17 +646,17 @@ public final class Backend implements AutoCloseable {
      * @return active voice index
      */
     public int getVoice() {
-        lock.readLock().lock();
+        lock.lock();
         try {
             checkClosed();
             try (Arena arena = Arena.ofConfined()) {
-                MemorySegment outVoice = arena.allocate(prism_h.C_LONG_LONG);
-                int res = prism_h.prism_backend_get_voice(handle, outVoice);
+                MemorySegment outVoice = arena.allocate(PrismNative.C_SIZE_T);
+                int res = PrismNative.prismBackendGetVoice(handle, outVoice);
                 PrismException.throwIfError(res);
-                return Math.toIntExact(outVoice.get(prism_h.C_LONG_LONG, 0));
+                return Math.toIntExact(PrismNative.readSizeT(outVoice, 0));
             }
         } finally {
-            lock.readLock().unlock();
+            lock.unlock();
         }
     }
 
@@ -540,17 +666,17 @@ public final class Backend implements AutoCloseable {
      * @return channel count (1 for mono, 2 for stereo)
      */
     public int getChannels() {
-        lock.readLock().lock();
+        lock.lock();
         try {
             checkClosed();
             try (Arena arena = Arena.ofConfined()) {
-                MemorySegment outChannels = arena.allocate(prism_h.C_LONG_LONG);
-                int res = prism_h.prism_backend_get_channels(handle, outChannels);
+                MemorySegment outChannels = arena.allocate(PrismNative.C_SIZE_T);
+                int res = PrismNative.prismBackendGetChannels(handle, outChannels);
                 PrismException.throwIfError(res);
-                return Math.toIntExact(outChannels.get(prism_h.C_LONG_LONG, 0));
+                return Math.toIntExact(PrismNative.readSizeT(outChannels, 0));
             }
         } finally {
-            lock.readLock().unlock();
+            lock.unlock();
         }
     }
 
@@ -560,55 +686,65 @@ public final class Backend implements AutoCloseable {
      * @return sample rate in Hz (e.g. 44100)
      */
     public int getSampleRate() {
-        lock.readLock().lock();
+        lock.lock();
         try {
             checkClosed();
             try (Arena arena = Arena.ofConfined()) {
-                MemorySegment outSampleRate = arena.allocate(prism_h.C_LONG_LONG);
-                int res = prism_h.prism_backend_get_sample_rate(handle, outSampleRate);
+                MemorySegment outSampleRate = arena.allocate(PrismNative.C_SIZE_T);
+                int res = PrismNative.prismBackendGetSampleRate(handle, outSampleRate);
                 PrismException.throwIfError(res);
-                return Math.toIntExact(outSampleRate.get(prism_h.C_LONG_LONG, 0));
+                return Math.toIntExact(PrismNative.readSizeT(outSampleRate, 0));
             }
         } finally {
-            lock.readLock().unlock();
+            lock.unlock();
         }
     }
 
     /**
-     * Gets the bit depth of the audio produced by this backend.
+     * Gets the native bit depth of the audio produced by this backend.
      *
      * @return bit depth (e.g. 16, 32)
      */
     public int getBitDepth() {
-        lock.readLock().lock();
+        lock.lock();
         try {
             checkClosed();
             try (Arena arena = Arena.ofConfined()) {
-                MemorySegment outBitDepth = arena.allocate(prism_h.C_LONG_LONG);
-                int res = prism_h.prism_backend_get_bit_depth(handle, outBitDepth);
+                MemorySegment outBitDepth = arena.allocate(PrismNative.C_SIZE_T);
+                int res = PrismNative.prismBackendGetBitDepth(handle, outBitDepth);
                 PrismException.throwIfError(res);
-                return Math.toIntExact(outBitDepth.get(prism_h.C_LONG_LONG, 0));
+                return Math.toIntExact(PrismNative.readSizeT(outBitDepth, 0));
             }
         } finally {
-            lock.readLock().unlock();
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Gets the combined audio format (channels, sample rate, and native bit depth) for this backend.
+     *
+     * @return audio format metadata
+     */
+    public AudioFormat getAudioFormat() {
+        lock.lock();
+        try {
+            checkClosed();
+            return new AudioFormat(getChannels(), getSampleRate(), getBitDepth());
+        } finally {
+            lock.unlock();
         }
     }
 
     @Override
     public void close() {
-        boolean shouldUnregister = false;
-        lock.writeLock().lock();
+        lock.lock();
         try {
             if (!closed) {
                 closed = true;
                 cleanable.clean();
-                shouldUnregister = true;
             }
         } finally {
-            lock.writeLock().unlock();
-        }
-        if (shouldUnregister) {
-            owner.unregisterChild(this);
+            lock.unlock();
         }
     }
 

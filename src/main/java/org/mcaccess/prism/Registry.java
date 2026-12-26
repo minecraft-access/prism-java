@@ -1,6 +1,6 @@
 package org.mcaccess.prism;
 
-import org.mcaccess.prism.natives.prism_h;
+import org.mcaccess.prism.natives.PrismNative;
 
 import java.lang.foreign.MemorySegment;
 import java.lang.ref.Cleaner;
@@ -12,8 +12,9 @@ import java.util.function.Function;
  * An immutable, frozen PRISM backend registry produced by {@link RegistryBuilder#freeze()}.
  * <p>
  * A {@link Registry} can be bound to one or more {@link Context} instances via
- * {@link Context.Builder#withRegistry(Registry)}. Each context retains its own native reference
- * to the registry, so this handle may be closed once the desired contexts have been created.
+ * {@link Context#Context(Registry)} or {@link Context.Builder#withRegistry(Registry)}.
+ * Each context retains its own native reference to the registry, so this handle may be closed
+ * once the desired contexts have been created.
  */
 public final class Registry implements AutoCloseable {
     private final MemorySegment handle;
@@ -32,7 +33,7 @@ public final class Registry implements AutoCloseable {
         @Override
         public void run() {
             if (released.compareAndSet(false, true) && !NativeUtils.isNull(handle)) {
-                prism_h.prism_registry_release(handle);
+                PrismNative.prismRegistryRelease(handle);
             }
         }
     }

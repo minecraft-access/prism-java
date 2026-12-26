@@ -1,14 +1,14 @@
 package org.mcaccess.prism;
 
-import org.mcaccess.prism.natives.PrismAudioCallback;
-import org.mcaccess.prism.natives.PrismBackendVTable;
-import org.mcaccess.prism.natives.prism_h;
-import org.mcaccess.prism.natives.prism_registry_builder_add_backend$userdata_free;
+import org.mcaccess.prism.natives.PrismNative;
 
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
 import java.lang.ref.Cleaner;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.nio.file.Path;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
@@ -22,10 +22,12 @@ import java.util.function.Supplier;
  * custom Java {@link CustomBackend} implementations, and native PRISM plugin shared libraries.
  */
 public final class RegistryBuilder implements AutoCloseable {
+    private static final System.Logger LOG = System.getLogger("org.mcaccess.prism.custom");
+
     private static final AtomicLong NEXT_REGISTRATION_ID = new AtomicLong(1L);
     private static final AtomicLong NEXT_INSTANCE_ID = new AtomicLong(1L);
     private static final ConcurrentHashMap<Long, CustomRegistration> LIVE_REGISTRATIONS = new ConcurrentHashMap<>();
-    private static final MemorySegment USERDATA_FREE_STUB = prism_registry_builder_add_backend$userdata_free.allocate(
+    private static final MemorySegment USERDATA_FREE_STUB = PrismNative.allocateUserdataFree(
             userdata -> {
                 try {
                     if (!NativeUtils.isNull(userdata)) {
@@ -34,8 +36,8 @@ public final class RegistryBuilder implements AutoCloseable {
                             reg.close();
                         }
                     }
-                } catch (Throwable ignored) {
-                    // Never allow exceptions to escape an FFM upcall stub into native code
+                } catch (Throwable t) {
+                    LOG.log(System.Logger.Level.ERROR, "Uncaught exception in custom backend userdata_free", t);
                 }
             },
             Arena.global()
@@ -58,7 +60,7 @@ public final class RegistryBuilder implements AutoCloseable {
         @Override
         public void run() {
             if (freed.compareAndSet(false, true) && !NativeUtils.isNull(handle)) {
-                prism_h.prism_registry_builder_free(handle);
+                PrismNative.prismRegistryBuilderFree(handle);
             }
         }
     }
@@ -68,7 +70,7 @@ public final class RegistryBuilder implements AutoCloseable {
      */
     public RegistryBuilder() {
         NativeUtils.ensureLoaded();
-        MemorySegment ptr = prism_h.prism_registry_builder_new();
+        MemorySegment ptr = PrismNative.prismRegistryBuilderNew();
         if (NativeUtils.isNull(ptr)) {
             throw new PrismException.MemoryFailure("Failed to allocate PRISM registry builder");
         }
@@ -77,23 +79,132 @@ public final class RegistryBuilder implements AutoCloseable {
     }
 
     /**
-     * Registers a custom Java backend with this registry builder.
+     * Registers a custom Java backend with a public no-argument constructor and no extra feature flags.
      *
-     * @param name     unique human-readable backend name
-     * @param priority selection priority (higher values are preferred)
-     * @param features feature flags declaring which {@link CustomBackend} operations are supported
-     * @param factory  factory invoked by PRISM to construct each backend instance
+     * @param name         unique human-readable backend name
+     * @param priority     non-negative selection priority (higher values are preferred)
+     * @param backendClass concrete {@link CustomBackend} implementation class with a public no-arg constructor
+     * @param <T>          custom backend type
      * @return the deterministic {@link BackendId} assigned to this backend
      */
-    public BackendId addBackend(
+    public <T extends CustomBackend> BackendId addBackend(
             String name,
             int priority,
-            BackendFeatures features,
-            Supplier<? extends CustomBackend> factory
+            Class<T> backendClass
+    ) {
+        return addBackend(name, priority, backendClass, BackendFeatures.EMPTY);
+    }
+
+    /**
+     * Registers a custom Java backend with a public no-argument constructor and non-method extra features.
+     *
+     * @param name          unique human-readable backend name
+     * @param priority      non-negative selection priority (higher values are preferred)
+     * @param backendClass  concrete {@link CustomBackend} implementation class with a public no-arg constructor
+     * @param extraFeatures non-method feature flags (classification, explicit selection, silence trimming)
+     * @param <T>           custom backend type
+     * @return the deterministic {@link BackendId} assigned to this backend
+     */
+    public <T extends CustomBackend> BackendId addBackend(
+            String name,
+            int priority,
+            Class<T> backendClass,
+            BackendFeatures extraFeatures
+    ) {
+        Objects.requireNonNull(backendClass, "backendClass must not be null");
+        if (backendClass.isInterface() || Modifier.isAbstract(backendClass.getModifiers())) {
+            throw new IllegalArgumentException("backendClass must be a concrete class: " + backendClass.getName());
+        }
+        Constructor<T> ctor;
+        try {
+            ctor = backendClass.getConstructor();
+        } catch (NoSuchMethodException e) {
+            throw new IllegalArgumentException(
+                    "backendClass must have a public no-argument constructor, or supply a factory Supplier: "
+                            + backendClass.getName(), e);
+        }
+        Supplier<T> factory = () -> {
+            try {
+                return ctor.newInstance();
+            } catch (ReflectiveOperationException e) {
+                throw new RuntimeException("Failed to instantiate custom backend " + backendClass.getName(), e);
+            }
+        };
+        return addBackend(name, priority, backendClass, extraFeatures, factory);
+    }
+
+    /**
+     * Registers a custom Java backend using an explicit factory and no extra feature flags.
+     * <p>
+     * Capability bits ({@code BIT_SUPPORTS_*}) are automatically derived from the methods
+     * overridden by {@code backendClass}.
+     *
+     * @param name         unique human-readable backend name
+     * @param priority     non-negative selection priority (higher values are preferred)
+     * @param backendClass concrete {@link CustomBackend} implementation class whose overrides determine capabilities
+     * @param factory      factory invoked by PRISM to construct each backend instance
+     * @param <T>          custom backend type
+     * @return the deterministic {@link BackendId} assigned to this backend
+     */
+    public <T extends CustomBackend> BackendId addBackend(
+            String name,
+            int priority,
+            Class<T> backendClass,
+            Supplier<? extends T> factory
+    ) {
+        return addBackend(name, priority, backendClass, BackendFeatures.EMPTY, factory);
+    }
+
+    /**
+     * Registers a custom Java backend using an explicit factory and optional non-method feature flags.
+     * <p>
+     * All operation capability bits ({@code BIT_SUPPORTS_*}) are automatically derived from the
+     * methods overridden by {@code backendClass} relative to {@link CustomBackend}, guaranteeing
+     * consistency between declared features and the native vtable. {@code extraFeatures} may only
+     * declare non-method metadata bits (such as {@link BackendFeatures#BIT_IS_SCREEN_READER},
+     * {@link BackendFeatures#BIT_IS_SPEECH_ENGINE}, {@link BackendFeatures#BIT_REQUIRES_EXPLICIT_SELECTION},
+     * or silence-trimming flags).
+     *
+     * @param name          unique human-readable backend name
+     * @param priority      non-negative selection priority (higher values are preferred)
+     * @param backendClass  concrete {@link CustomBackend} implementation class whose overrides determine capabilities
+     * @param extraFeatures non-method feature flags (must not declare method-derived {@code BIT_SUPPORTS_*} bits)
+     * @param factory       factory invoked by PRISM to construct each backend instance
+     * @param <T>           custom backend type
+     * @return the deterministic {@link BackendId} assigned to this backend
+     */
+    public <T extends CustomBackend> BackendId addBackend(
+            String name,
+            int priority,
+            Class<T> backendClass,
+            BackendFeatures extraFeatures,
+            Supplier<? extends T> factory
     ) {
         NativeUtils.validateNonEmptyCString(name, "Backend name");
-        Objects.requireNonNull(features, "features must not be null");
+        if (priority < 0) {
+            throw new IllegalArgumentException("priority must be non-negative: " + priority);
+        }
+        Objects.requireNonNull(backendClass, "backendClass must not be null");
+        if (backendClass == CustomBackend.class || backendClass.isInterface()) {
+            throw new IllegalArgumentException("backendClass must be a CustomBackend implementation class: " + backendClass.getName());
+        }
+        Objects.requireNonNull(extraFeatures, "extraFeatures must not be null");
         Objects.requireNonNull(factory, "factory must not be null");
+
+        long offendingMethodBits = extraFeatures.bits() & BackendFeatures.METHOD_DERIVED_MASK;
+        if (offendingMethodBits != 0L) {
+            throw new IllegalArgumentException(
+                    String.format("extraFeatures must not declare method-derived capability bits (0x%x); override the corresponding CustomBackend methods instead", offendingMethodBits)
+            );
+        }
+        if (extraFeatures.has(BackendFeatures.BIT_IS_SUPPORTED_AT_RUNTIME)) {
+            throw new IllegalArgumentException(
+                    "extraFeatures must not declare BIT_IS_SUPPORTED_AT_RUNTIME; override CustomBackend.isSupported() instead"
+            );
+        }
+
+        long derivedMethodBits = deriveMethodFeatureBits(backendClass);
+        long combinedFeatures = derivedMethodBits | extraFeatures.bits();
 
         lock.writeLock().lock();
         try {
@@ -106,23 +217,22 @@ public final class RegistryBuilder implements AutoCloseable {
             try (Arena callArena = Arena.ofConfined()) {
                 // Allocate the vtable struct in callArena (not registration.arena) because PRISM copies
                 // the struct by value and may invoke userdata_free synchronously on failure during this call.
-                MemorySegment vtable = registration.populateVTable(callArena, features);
+                MemorySegment vtable = registration.populateVTable(callArena, derivedMethodBits);
                 MemorySegment nameSeg = callArena.allocateFrom(name);
-                MemorySegment outId = callArena.allocate(prism_h.C_LONG_LONG);
+                MemorySegment outId = callArena.allocate(PrismNative.C_UINT64);
                 MemorySegment userdata = MemorySegment.ofAddress(regId);
 
-                int res = prism_h.prism_registry_builder_add_backend(
+                int res = PrismNative.prismRegistryBuilderAddBackend(
                         handle,
                         nameSeg,
                         priority,
-                        features.toBits(),
+                        combinedFeatures,
                         vtable,
                         userdata,
                         USERDATA_FREE_STUB,
                         outId
                 );
-                if (res != prism_h.PRISM_OK()) {
-                    // PRISM invokes userdata_free on failure, but remove defensively if still present.
+                if (res != PrismError.OK.code()) {
                     CustomRegistration leftover = LIVE_REGISTRATIONS.remove(regId);
                     if (leftover != null) {
                         leftover.close();
@@ -130,7 +240,7 @@ public final class RegistryBuilder implements AutoCloseable {
                     PrismException.throwIfError(res);
                 }
 
-                return BackendId.of(outId.get(prism_h.C_LONG_LONG, 0));
+                return BackendId.of(outId.get(PrismNative.C_UINT64, 0));
             } catch (Throwable t) {
                 CustomRegistration leftover = LIVE_REGISTRATIONS.remove(regId);
                 if (leftover != null) {
@@ -179,10 +289,10 @@ public final class RegistryBuilder implements AutoCloseable {
             checkUsable();
             try (Arena callArena = Arena.ofConfined()) {
                 MemorySegment pathSeg = callArena.allocateFrom(rawPath);
-                MemorySegment outCount = callArena.allocate(prism_h.C_LONG_LONG);
-                int res = prism_h.prism_registry_builder_add_library(handle, pathSeg, priorityOverride, outCount);
+                MemorySegment outCount = callArena.allocate(PrismNative.C_SIZE_T);
+                int res = PrismNative.prismRegistryBuilderAddLibrary(handle, pathSeg, priorityOverride, outCount);
                 PrismException.throwIfError(res);
-                return Math.toIntExact(outCount.get(prism_h.C_LONG_LONG, 0));
+                return Math.toIntExact(PrismNative.readSizeT(outCount, 0));
             }
         } finally {
             lock.writeLock().unlock();
@@ -201,7 +311,7 @@ public final class RegistryBuilder implements AutoCloseable {
         try {
             checkUsable();
             frozen = true;
-            MemorySegment registryPtr = prism_h.prism_registry_freeze(handle);
+            MemorySegment registryPtr = PrismNative.prismRegistryFreeze(handle);
             if (NativeUtils.isNull(registryPtr)) {
                 throw new PrismException.MemoryFailure("Failed to freeze PRISM registry");
             }
@@ -254,9 +364,48 @@ public final class RegistryBuilder implements AutoCloseable {
         }
     }
 
+    private static long deriveMethodFeatureBits(Class<?> backendClass) {
+        long bits = 0L;
+        if (isOverridden(backendClass, "speak", String.class, boolean.class)) bits |= BackendFeatures.BIT_SUPPORTS_SPEAK;
+        if (isOverridden(backendClass, "speakToMemory", String.class, AudioCallback.class)) bits |= BackendFeatures.BIT_SUPPORTS_SPEAK_TO_MEMORY;
+        if (isOverridden(backendClass, "braille", String.class)) bits |= BackendFeatures.BIT_SUPPORTS_BRAILLE;
+        if (isOverridden(backendClass, "output", String.class, boolean.class)) bits |= BackendFeatures.BIT_SUPPORTS_OUTPUT;
+        if (isOverridden(backendClass, "stop")) bits |= BackendFeatures.BIT_SUPPORTS_STOP;
+        if (isOverridden(backendClass, "pause")) bits |= BackendFeatures.BIT_SUPPORTS_PAUSE;
+        if (isOverridden(backendClass, "resume")) bits |= BackendFeatures.BIT_SUPPORTS_RESUME;
+        if (isOverridden(backendClass, "isSpeaking")) bits |= BackendFeatures.BIT_SUPPORTS_IS_SPEAKING;
+        if (isOverridden(backendClass, "setVolume", float.class)) bits |= BackendFeatures.BIT_SUPPORTS_SET_VOLUME;
+        if (isOverridden(backendClass, "getVolume")) bits |= BackendFeatures.BIT_SUPPORTS_GET_VOLUME;
+        if (isOverridden(backendClass, "setRate", float.class)) bits |= BackendFeatures.BIT_SUPPORTS_SET_RATE;
+        if (isOverridden(backendClass, "getRate")) bits |= BackendFeatures.BIT_SUPPORTS_GET_RATE;
+        if (isOverridden(backendClass, "setPitch", float.class)) bits |= BackendFeatures.BIT_SUPPORTS_SET_PITCH;
+        if (isOverridden(backendClass, "getPitch")) bits |= BackendFeatures.BIT_SUPPORTS_GET_PITCH;
+        if (isOverridden(backendClass, "refreshVoices")) bits |= BackendFeatures.BIT_SUPPORTS_REFRESH_VOICES;
+        if (isOverridden(backendClass, "getVoicesCount")) bits |= BackendFeatures.BIT_SUPPORTS_COUNT_VOICES;
+        if (isOverridden(backendClass, "getVoiceName", int.class)) bits |= BackendFeatures.BIT_SUPPORTS_GET_VOICE_NAME;
+        if (isOverridden(backendClass, "getVoiceLanguage", int.class)) bits |= BackendFeatures.BIT_SUPPORTS_GET_VOICE_LANGUAGE;
+        if (isOverridden(backendClass, "setVoice", int.class)) bits |= BackendFeatures.BIT_SUPPORTS_SET_VOICE;
+        if (isOverridden(backendClass, "getVoice")) bits |= BackendFeatures.BIT_SUPPORTS_GET_VOICE;
+        if (isOverridden(backendClass, "getChannels")) bits |= BackendFeatures.BIT_SUPPORTS_GET_CHANNELS;
+        if (isOverridden(backendClass, "getSampleRate")) bits |= BackendFeatures.BIT_SUPPORTS_GET_SAMPLE_RATE;
+        if (isOverridden(backendClass, "getBitDepth")) bits |= BackendFeatures.BIT_SUPPORTS_GET_BIT_DEPTH;
+        return bits;
+    }
+
+    private static boolean isOverridden(Class<?> backendClass, String methodName, Class<?>... paramTypes) {
+        try {
+            Method method = backendClass.getMethod(methodName, paramTypes);
+            return method.getDeclaringClass() != CustomBackend.class;
+        } catch (NoSuchMethodException e) {
+            throw new AssertionError("Missing CustomBackend method " + methodName, e);
+        }
+    }
+
     private static final class InstanceState {
         final CustomBackend backend;
-        private Arena stringArena;
+        // Retain the latest returned transient C string until the next voice query or destroy,
+        // using an automatic arena to avoid shared-arena close handshakes on every query.
+        private MemorySegment transientString;
 
         InstanceState(CustomBackend backend) {
             this.backend = backend;
@@ -264,28 +413,23 @@ public final class RegistryBuilder implements AutoCloseable {
 
         synchronized MemorySegment allocateTransientCString(String value) {
             if (value == null) {
-                throw new PrismException.InvalidParam("Returned string must not be null");
+                throw new PrismException.Internal("CustomBackend returned a null string");
             }
             if (value.indexOf('\0') >= 0) {
-                throw new PrismException.InvalidParam("Returned string must not contain embedded null characters");
+                throw new PrismException.Internal("CustomBackend returned a string containing embedded NUL characters");
             }
-            if (stringArena != null) {
-                stringArena.close();
-            }
-            stringArena = Arena.ofShared();
-            return stringArena.allocateFrom(value);
+            MemorySegment seg = Arena.ofAuto().allocateFrom(value);
+            this.transientString = seg;
+            return seg;
         }
 
         synchronized void close() {
             try {
                 backend.close();
-            } catch (Throwable ignored) {
-                // Never propagate exceptions from native destroy callback
+            } catch (Throwable t) {
+                LOG.log(System.Logger.Level.ERROR, "Uncaught exception in CustomBackend.close()", t);
             } finally {
-                if (stringArena != null) {
-                    stringArena.close();
-                    stringArena = null;
-                }
+                transientString = null;
             }
         }
     }
@@ -301,83 +445,83 @@ public final class RegistryBuilder implements AutoCloseable {
             this.arena = Arena.ofShared();
         }
 
-        MemorySegment populateVTable(Arena vtableArena, BackendFeatures features) {
-            MemorySegment vtable = PrismBackendVTable.allocate(vtableArena);
-            PrismBackendVTable.size(vtable, PrismBackendVTable.layout().byteSize());
+        MemorySegment populateVTable(Arena vtableArena, long methodBits) {
+            MemorySegment vtable = vtableArena.allocate(PrismNative.PRISM_BACKEND_VTABLE_LAYOUT);
+            PrismNative.writeSizeT(vtable, PrismNative.VT_SIZE_OFFSET, PrismNative.PRISM_BACKEND_VTABLE_LAYOUT.byteSize());
 
-            PrismBackendVTable.create(vtable, PrismBackendVTable.create.allocate(this::onCreate, arena));
-            PrismBackendVTable.destroy(vtable, PrismBackendVTable.destroy.allocate(this::onDestroy, arena));
-            PrismBackendVTable.is_supported(vtable, PrismBackendVTable.is_supported.allocate(this::onIsSupported, arena));
-            PrismBackendVTable.initialize(vtable, PrismBackendVTable.initialize.allocate(this::onInitialize, arena));
+            vtable.set(PrismNative.C_POINTER, PrismNative.VT_CREATE_OFFSET, PrismNative.allocateVtCreate(this::onCreate, arena));
+            vtable.set(PrismNative.C_POINTER, PrismNative.VT_DESTROY_OFFSET, PrismNative.allocateVtDestroy(this::onDestroy, arena));
+            vtable.set(PrismNative.C_POINTER, PrismNative.VT_IS_SUPPORTED_OFFSET, PrismNative.allocateVtIsSupported(this::onIsSupported, arena));
+            vtable.set(PrismNative.C_POINTER, PrismNative.VT_INITIALIZE_OFFSET, PrismNative.allocateVtNoArgs(this::onInitialize, arena));
 
-            if (features.supportsSpeak()) {
-                PrismBackendVTable.speak(vtable, PrismBackendVTable.speak.allocate(this::onSpeak, arena));
+            if ((methodBits & BackendFeatures.BIT_SUPPORTS_SPEAK) != 0L) {
+                vtable.set(PrismNative.C_POINTER, PrismNative.VT_SPEAK_OFFSET, PrismNative.allocateVtTextBool(this::onSpeak, arena));
             }
-            if (features.supportsSpeakToMemory()) {
-                PrismBackendVTable.speak_to_memory(vtable, PrismBackendVTable.speak_to_memory.allocate(this::onSpeakToMemory, arena));
+            if ((methodBits & BackendFeatures.BIT_SUPPORTS_SPEAK_TO_MEMORY) != 0L) {
+                vtable.set(PrismNative.C_POINTER, PrismNative.VT_SPEAK_TO_MEMORY_OFFSET, PrismNative.allocateVtSpeakToMemory(this::onSpeakToMemory, arena));
             }
-            if (features.supportsBraille()) {
-                PrismBackendVTable.braille(vtable, PrismBackendVTable.braille.allocate(this::onBraille, arena));
+            if ((methodBits & BackendFeatures.BIT_SUPPORTS_BRAILLE) != 0L) {
+                vtable.set(PrismNative.C_POINTER, PrismNative.VT_BRAILLE_OFFSET, PrismNative.allocateVtPtrArg(this::onBraille, arena));
             }
-            if (features.supportsOutput()) {
-                PrismBackendVTable.output(vtable, PrismBackendVTable.output.allocate(this::onOutput, arena));
+            if ((methodBits & BackendFeatures.BIT_SUPPORTS_OUTPUT) != 0L) {
+                vtable.set(PrismNative.C_POINTER, PrismNative.VT_OUTPUT_OFFSET, PrismNative.allocateVtTextBool(this::onOutput, arena));
             }
-            if (features.supportsStop()) {
-                PrismBackendVTable.stop(vtable, PrismBackendVTable.stop.allocate(this::onStop, arena));
+            if ((methodBits & BackendFeatures.BIT_SUPPORTS_STOP) != 0L) {
+                vtable.set(PrismNative.C_POINTER, PrismNative.VT_STOP_OFFSET, PrismNative.allocateVtNoArgs(this::onStop, arena));
             }
-            if (features.supportsPause()) {
-                PrismBackendVTable.pause(vtable, PrismBackendVTable.pause.allocate(this::onPause, arena));
+            if ((methodBits & BackendFeatures.BIT_SUPPORTS_PAUSE) != 0L) {
+                vtable.set(PrismNative.C_POINTER, PrismNative.VT_PAUSE_OFFSET, PrismNative.allocateVtNoArgs(this::onPause, arena));
             }
-            if (features.supportsResume()) {
-                PrismBackendVTable.resume(vtable, PrismBackendVTable.resume.allocate(this::onResume, arena));
+            if ((methodBits & BackendFeatures.BIT_SUPPORTS_RESUME) != 0L) {
+                vtable.set(PrismNative.C_POINTER, PrismNative.VT_RESUME_OFFSET, PrismNative.allocateVtNoArgs(this::onResume, arena));
             }
-            if (features.supportsIsSpeaking()) {
-                PrismBackendVTable.is_speaking(vtable, PrismBackendVTable.is_speaking.allocate(this::onIsSpeaking, arena));
+            if ((methodBits & BackendFeatures.BIT_SUPPORTS_IS_SPEAKING) != 0L) {
+                vtable.set(PrismNative.C_POINTER, PrismNative.VT_IS_SPEAKING_OFFSET, PrismNative.allocateVtPtrArg(this::onIsSpeaking, arena));
             }
-            if (features.supportsSetVolume()) {
-                PrismBackendVTable.set_volume(vtable, PrismBackendVTable.set_volume.allocate(this::onSetVolume, arena));
+            if ((methodBits & BackendFeatures.BIT_SUPPORTS_SET_VOLUME) != 0L) {
+                vtable.set(PrismNative.C_POINTER, PrismNative.VT_SET_VOLUME_OFFSET, PrismNative.allocateVtFloatArg(this::onSetVolume, arena));
             }
-            if (features.supportsGetVolume()) {
-                PrismBackendVTable.get_volume(vtable, PrismBackendVTable.get_volume.allocate(this::onGetVolume, arena));
+            if ((methodBits & BackendFeatures.BIT_SUPPORTS_GET_VOLUME) != 0L) {
+                vtable.set(PrismNative.C_POINTER, PrismNative.VT_GET_VOLUME_OFFSET, PrismNative.allocateVtPtrArg(this::onGetVolume, arena));
             }
-            if (features.supportsSetRate()) {
-                PrismBackendVTable.set_rate(vtable, PrismBackendVTable.set_rate.allocate(this::onSetRate, arena));
+            if ((methodBits & BackendFeatures.BIT_SUPPORTS_SET_RATE) != 0L) {
+                vtable.set(PrismNative.C_POINTER, PrismNative.VT_SET_RATE_OFFSET, PrismNative.allocateVtFloatArg(this::onSetRate, arena));
             }
-            if (features.supportsGetRate()) {
-                PrismBackendVTable.get_rate(vtable, PrismBackendVTable.get_rate.allocate(this::onGetRate, arena));
+            if ((methodBits & BackendFeatures.BIT_SUPPORTS_GET_RATE) != 0L) {
+                vtable.set(PrismNative.C_POINTER, PrismNative.VT_GET_RATE_OFFSET, PrismNative.allocateVtPtrArg(this::onGetRate, arena));
             }
-            if (features.supportsSetPitch()) {
-                PrismBackendVTable.set_pitch(vtable, PrismBackendVTable.set_pitch.allocate(this::onSetPitch, arena));
+            if ((methodBits & BackendFeatures.BIT_SUPPORTS_SET_PITCH) != 0L) {
+                vtable.set(PrismNative.C_POINTER, PrismNative.VT_SET_PITCH_OFFSET, PrismNative.allocateVtFloatArg(this::onSetPitch, arena));
             }
-            if (features.supportsGetPitch()) {
-                PrismBackendVTable.get_pitch(vtable, PrismBackendVTable.get_pitch.allocate(this::onGetPitch, arena));
+            if ((methodBits & BackendFeatures.BIT_SUPPORTS_GET_PITCH) != 0L) {
+                vtable.set(PrismNative.C_POINTER, PrismNative.VT_GET_PITCH_OFFSET, PrismNative.allocateVtPtrArg(this::onGetPitch, arena));
             }
-            if (features.supportsRefreshVoices()) {
-                PrismBackendVTable.refresh_voices(vtable, PrismBackendVTable.refresh_voices.allocate(this::onRefreshVoices, arena));
+            if ((methodBits & BackendFeatures.BIT_SUPPORTS_REFRESH_VOICES) != 0L) {
+                vtable.set(PrismNative.C_POINTER, PrismNative.VT_REFRESH_VOICES_OFFSET, PrismNative.allocateVtNoArgs(this::onRefreshVoices, arena));
             }
-            if (features.supportsCountVoices()) {
-                PrismBackendVTable.count_voices(vtable, PrismBackendVTable.count_voices.allocate(this::onCountVoices, arena));
+            if ((methodBits & BackendFeatures.BIT_SUPPORTS_COUNT_VOICES) != 0L) {
+                vtable.set(PrismNative.C_POINTER, PrismNative.VT_COUNT_VOICES_OFFSET, PrismNative.allocateVtPtrArg(this::onCountVoices, arena));
             }
-            if (features.supportsGetVoiceName()) {
-                PrismBackendVTable.get_voice_name(vtable, PrismBackendVTable.get_voice_name.allocate(this::onGetVoiceName, arena));
+            if ((methodBits & BackendFeatures.BIT_SUPPORTS_GET_VOICE_NAME) != 0L) {
+                vtable.set(PrismNative.C_POINTER, PrismNative.VT_GET_VOICE_NAME_OFFSET, PrismNative.allocateVtSizeTPtrArg(this::onGetVoiceName, arena));
             }
-            if (features.supportsGetVoiceLanguage()) {
-                PrismBackendVTable.get_voice_language(vtable, PrismBackendVTable.get_voice_language.allocate(this::onGetVoiceLanguage, arena));
+            if ((methodBits & BackendFeatures.BIT_SUPPORTS_GET_VOICE_LANGUAGE) != 0L) {
+                vtable.set(PrismNative.C_POINTER, PrismNative.VT_GET_VOICE_LANGUAGE_OFFSET, PrismNative.allocateVtSizeTPtrArg(this::onGetVoiceLanguage, arena));
             }
-            if (features.supportsSetVoice()) {
-                PrismBackendVTable.set_voice(vtable, PrismBackendVTable.set_voice.allocate(this::onSetVoice, arena));
+            if ((methodBits & BackendFeatures.BIT_SUPPORTS_SET_VOICE) != 0L) {
+                vtable.set(PrismNative.C_POINTER, PrismNative.VT_SET_VOICE_OFFSET, PrismNative.allocateVtSizeTArg(this::onSetVoice, arena));
             }
-            if (features.supportsGetVoice()) {
-                PrismBackendVTable.get_voice(vtable, PrismBackendVTable.get_voice.allocate(this::onGetVoice, arena));
+            if ((methodBits & BackendFeatures.BIT_SUPPORTS_GET_VOICE) != 0L) {
+                vtable.set(PrismNative.C_POINTER, PrismNative.VT_GET_VOICE_OFFSET, PrismNative.allocateVtPtrArg(this::onGetVoice, arena));
             }
-            if (features.supportsGetChannels()) {
-                PrismBackendVTable.get_channels(vtable, PrismBackendVTable.get_channels.allocate(this::onGetChannels, arena));
+            if ((methodBits & BackendFeatures.BIT_SUPPORTS_GET_CHANNELS) != 0L) {
+                vtable.set(PrismNative.C_POINTER, PrismNative.VT_GET_CHANNELS_OFFSET, PrismNative.allocateVtPtrArg(this::onGetChannels, arena));
             }
-            if (features.supportsGetSampleRate()) {
-                PrismBackendVTable.get_sample_rate(vtable, PrismBackendVTable.get_sample_rate.allocate(this::onGetSampleRate, arena));
+            if ((methodBits & BackendFeatures.BIT_SUPPORTS_GET_SAMPLE_RATE) != 0L) {
+                vtable.set(PrismNative.C_POINTER, PrismNative.VT_GET_SAMPLE_RATE_OFFSET, PrismNative.allocateVtPtrArg(this::onGetSampleRate, arena));
             }
-            if (features.supportsGetBitDepth()) {
-                PrismBackendVTable.get_bit_depth(vtable, PrismBackendVTable.get_bit_depth.allocate(this::onGetBitDepth, arena));
+            if ((methodBits & BackendFeatures.BIT_SUPPORTS_GET_BIT_DEPTH) != 0L) {
+                vtable.set(PrismNative.C_POINTER, PrismNative.VT_GET_BIT_DEPTH_OFFSET, PrismNative.allocateVtPtrArg(this::onGetBitDepth, arena));
             }
             return vtable;
         }
@@ -402,7 +546,8 @@ public final class RegistryBuilder implements AutoCloseable {
                 long id = NEXT_INSTANCE_ID.getAndIncrement();
                 instances.put(id, new InstanceState(backend));
                 return MemorySegment.ofAddress(id);
-            } catch (Throwable ignored) {
+            } catch (Throwable t) {
+                LOG.log(System.Logger.Level.ERROR, "Custom backend factory threw an exception", t);
                 return MemorySegment.NULL;
             }
         }
@@ -419,17 +564,18 @@ public final class RegistryBuilder implements AutoCloseable {
         private boolean onIsSupported(MemorySegment instancePtr) {
             try {
                 return requireInstance(instancePtr).backend.isSupported();
-            } catch (Throwable ignored) {
+            } catch (Throwable t) {
+                LOG.log(System.Logger.Level.ERROR, "CustomBackend.isSupported() threw an exception", t);
                 return false;
             }
         }
 
         private int onInitialize(MemorySegment instancePtr) {
-            return runGuarded(() -> requireInstance(instancePtr).backend.initialize());
+            return runGuarded("initialize", () -> requireInstance(instancePtr).backend.initialize());
         }
 
         private int onSpeak(MemorySegment instancePtr, MemorySegment textPtr, boolean interrupt) {
-            return runGuarded(() -> requireInstance(instancePtr).backend.speak(NativeUtils.readCString(textPtr), interrupt));
+            return runGuarded("speak", () -> requireInstance(instancePtr).backend.speak(NativeUtils.readCString(textPtr), interrupt));
         }
 
         private int onSpeakToMemory(
@@ -438,171 +584,200 @@ public final class RegistryBuilder implements AutoCloseable {
                 MemorySegment callbackPtr,
                 MemorySegment userdataPtr
         ) {
-            return runGuarded(() -> {
+            return runGuarded("speakToMemory", () -> {
                 CustomBackend backend = requireInstance(instancePtr).backend;
                 String text = NativeUtils.readCString(textPtr);
-                backend.speakToMemory(text, (samples, channels, sampleRate) -> {
-                    Objects.requireNonNull(samples, "samples must not be null");
-                    try (Arena sampleArena = Arena.ofConfined()) {
-                        MemorySegment buf = samples.length == 0
-                                ? MemorySegment.NULL
-                                : sampleArena.allocateFrom(ValueLayout.JAVA_FLOAT, samples);
-                        PrismAudioCallback.invoke(callbackPtr, userdataPtr, buf, samples.length, channels, sampleRate);
-                    }
-                });
+                AtomicBoolean active = new AtomicBoolean(true);
+                try {
+                    backend.speakToMemory(text, (samples, channels, sampleRate) -> {
+                        if (!active.get()) {
+                            throw new IllegalStateException(
+                                    "AudioCallback must not be invoked after CustomBackend.speakToMemory() has returned"
+                            );
+                        }
+                        Objects.requireNonNull(samples, "samples must not be null");
+                        if (channels <= 0) {
+                            throw new PrismException.InvalidAudioFormat("channels must be positive: " + channels);
+                        }
+                        if (sampleRate <= 0) {
+                            throw new PrismException.InvalidAudioFormat("sampleRate must be positive: " + sampleRate);
+                        }
+                        try (Arena sampleArena = Arena.ofConfined()) {
+                            MemorySegment buf = samples.length == 0
+                                    ? MemorySegment.NULL
+                                    : sampleArena.allocateFrom(ValueLayout.JAVA_FLOAT, samples);
+                            PrismNative.invokeAudioCallback(callbackPtr, userdataPtr, buf, samples.length, channels, sampleRate);
+                        }
+                    });
+                } finally {
+                    active.set(false);
+                }
             });
         }
 
         private int onBraille(MemorySegment instancePtr, MemorySegment textPtr) {
-            return runGuarded(() -> requireInstance(instancePtr).backend.braille(NativeUtils.readCString(textPtr)));
+            return runGuarded("braille", () -> requireInstance(instancePtr).backend.braille(NativeUtils.readCString(textPtr)));
         }
 
         private int onOutput(MemorySegment instancePtr, MemorySegment textPtr, boolean interrupt) {
-            return runGuarded(() -> requireInstance(instancePtr).backend.output(NativeUtils.readCString(textPtr), interrupt));
+            return runGuarded("output", () -> requireInstance(instancePtr).backend.output(NativeUtils.readCString(textPtr), interrupt));
         }
 
         private int onStop(MemorySegment instancePtr) {
-            return runGuarded(() -> requireInstance(instancePtr).backend.stop());
+            return runGuarded("stop", () -> requireInstance(instancePtr).backend.stop());
         }
 
         private int onPause(MemorySegment instancePtr) {
-            return runGuarded(() -> requireInstance(instancePtr).backend.pause());
+            return runGuarded("pause", () -> requireInstance(instancePtr).backend.pause());
         }
 
         private int onResume(MemorySegment instancePtr) {
-            return runGuarded(() -> requireInstance(instancePtr).backend.resume());
+            return runGuarded("resume", () -> requireInstance(instancePtr).backend.resume());
         }
 
         private int onIsSpeaking(MemorySegment instancePtr, MemorySegment outSpeaking) {
-            return runGuarded(() -> {
+            return runGuarded("isSpeaking", () -> {
                 boolean speaking = requireInstance(instancePtr).backend.isSpeaking();
-                outSpeaking.reinterpret(ValueLayout.JAVA_BOOLEAN.byteSize()).set(ValueLayout.JAVA_BOOLEAN, 0, speaking);
+                outSpeaking.reinterpret(PrismNative.C_BOOL.byteSize()).set(PrismNative.C_BOOL, 0, speaking);
             });
         }
 
         private int onSetVolume(MemorySegment instancePtr, float volume) {
-            return runGuarded(() -> requireInstance(instancePtr).backend.setVolume(volume));
+            return runGuarded("setVolume", () -> requireInstance(instancePtr).backend.setVolume(volume));
         }
 
         private int onGetVolume(MemorySegment instancePtr, MemorySegment outVolume) {
-            return runGuarded(() -> {
+            return runGuarded("getVolume", () -> {
                 float value = requireInstance(instancePtr).backend.getVolume();
-                outVolume.reinterpret(ValueLayout.JAVA_FLOAT.byteSize()).set(ValueLayout.JAVA_FLOAT, 0, value);
+                outVolume.reinterpret(PrismNative.C_FLOAT.byteSize()).set(PrismNative.C_FLOAT, 0, value);
             });
         }
 
         private int onSetRate(MemorySegment instancePtr, float rate) {
-            return runGuarded(() -> requireInstance(instancePtr).backend.setRate(rate));
+            return runGuarded("setRate", () -> requireInstance(instancePtr).backend.setRate(rate));
         }
 
         private int onGetRate(MemorySegment instancePtr, MemorySegment outRate) {
-            return runGuarded(() -> {
+            return runGuarded("getRate", () -> {
                 float value = requireInstance(instancePtr).backend.getRate();
-                outRate.reinterpret(ValueLayout.JAVA_FLOAT.byteSize()).set(ValueLayout.JAVA_FLOAT, 0, value);
+                outRate.reinterpret(PrismNative.C_FLOAT.byteSize()).set(PrismNative.C_FLOAT, 0, value);
             });
         }
 
         private int onSetPitch(MemorySegment instancePtr, float pitch) {
-            return runGuarded(() -> requireInstance(instancePtr).backend.setPitch(pitch));
+            return runGuarded("setPitch", () -> requireInstance(instancePtr).backend.setPitch(pitch));
         }
 
         private int onGetPitch(MemorySegment instancePtr, MemorySegment outPitch) {
-            return runGuarded(() -> {
+            return runGuarded("getPitch", () -> {
                 float value = requireInstance(instancePtr).backend.getPitch();
-                outPitch.reinterpret(ValueLayout.JAVA_FLOAT.byteSize()).set(ValueLayout.JAVA_FLOAT, 0, value);
+                outPitch.reinterpret(PrismNative.C_FLOAT.byteSize()).set(PrismNative.C_FLOAT, 0, value);
             });
         }
 
         private int onRefreshVoices(MemorySegment instancePtr) {
-            return runGuarded(() -> requireInstance(instancePtr).backend.refreshVoices());
+            return runGuarded("refreshVoices", () -> requireInstance(instancePtr).backend.refreshVoices());
         }
 
         private int onCountVoices(MemorySegment instancePtr, MemorySegment outCount) {
-            return runGuarded(() -> {
-                int count = requireInstance(instancePtr).backend.countVoices();
+            return runGuarded("getVoicesCount", () -> {
+                int count = requireInstance(instancePtr).backend.getVoicesCount();
                 if (count < 0) {
-                    throw new PrismException.RangeOutOfBounds("Voice count must be non-negative: " + count);
+                    throw new PrismException.Internal("CustomBackend.getVoicesCount() returned negative count: " + count);
                 }
-                outCount.reinterpret(prism_h.C_LONG_LONG.byteSize()).set(prism_h.C_LONG_LONG, 0, count);
+                PrismNative.writeSizeT(outCount.reinterpret(PrismNative.C_SIZE_T.byteSize()), 0, count);
             });
         }
 
         private int onGetVoiceName(MemorySegment instancePtr, long voiceId, MemorySegment outName) {
-            return runGuarded(() -> {
+            return runGuarded("getVoiceName", () -> {
                 InstanceState state = requireInstance(instancePtr);
-                String name = state.backend.getVoiceName(Math.toIntExact(voiceId));
+                int idx = toVoiceIndex(voiceId);
+                String name = state.backend.getVoiceName(idx);
                 MemorySegment strSeg = state.allocateTransientCString(name);
-                outName.reinterpret(prism_h.C_POINTER.byteSize()).set(prism_h.C_POINTER, 0, strSeg);
+                outName.reinterpret(PrismNative.C_POINTER.byteSize()).set(PrismNative.C_POINTER, 0, strSeg);
             });
         }
 
         private int onGetVoiceLanguage(MemorySegment instancePtr, long voiceId, MemorySegment outLang) {
-            return runGuarded(() -> {
+            return runGuarded("getVoiceLanguage", () -> {
                 InstanceState state = requireInstance(instancePtr);
-                String lang = state.backend.getVoiceLanguage(Math.toIntExact(voiceId));
+                int idx = toVoiceIndex(voiceId);
+                String lang = state.backend.getVoiceLanguage(idx);
                 MemorySegment strSeg = state.allocateTransientCString(lang);
-                outLang.reinterpret(prism_h.C_POINTER.byteSize()).set(prism_h.C_POINTER, 0, strSeg);
+                outLang.reinterpret(PrismNative.C_POINTER.byteSize()).set(PrismNative.C_POINTER, 0, strSeg);
             });
         }
 
         private int onSetVoice(MemorySegment instancePtr, long voiceId) {
-            return runGuarded(() -> requireInstance(instancePtr).backend.setVoice(Math.toIntExact(voiceId)));
+            return runGuarded("setVoice", () -> requireInstance(instancePtr).backend.setVoice(toVoiceIndex(voiceId)));
         }
 
         private int onGetVoice(MemorySegment instancePtr, MemorySegment outVoiceId) {
-            return runGuarded(() -> {
+            return runGuarded("getVoice", () -> {
                 int voiceId = requireInstance(instancePtr).backend.getVoice();
                 if (voiceId < 0) {
-                    throw new PrismException.RangeOutOfBounds("Voice index must be non-negative: " + voiceId);
+                    throw new PrismException.Internal("CustomBackend.getVoice() returned negative index: " + voiceId);
                 }
-                outVoiceId.reinterpret(prism_h.C_LONG_LONG.byteSize()).set(prism_h.C_LONG_LONG, 0, voiceId);
+                PrismNative.writeSizeT(outVoiceId.reinterpret(PrismNative.C_SIZE_T.byteSize()), 0, voiceId);
             });
         }
 
         private int onGetChannels(MemorySegment instancePtr, MemorySegment outChannels) {
-            return runGuarded(() -> {
+            return runGuarded("getChannels", () -> {
                 int channels = requireInstance(instancePtr).backend.getChannels();
                 if (channels < 0) {
-                    throw new PrismException.RangeOutOfBounds("Channels must be non-negative: " + channels);
+                    throw new PrismException.Internal("CustomBackend.getChannels() returned negative value: " + channels);
                 }
-                outChannels.reinterpret(prism_h.C_LONG_LONG.byteSize()).set(prism_h.C_LONG_LONG, 0, channels);
+                PrismNative.writeSizeT(outChannels.reinterpret(PrismNative.C_SIZE_T.byteSize()), 0, channels);
             });
         }
 
         private int onGetSampleRate(MemorySegment instancePtr, MemorySegment outSampleRate) {
-            return runGuarded(() -> {
+            return runGuarded("getSampleRate", () -> {
                 int sampleRate = requireInstance(instancePtr).backend.getSampleRate();
                 if (sampleRate < 0) {
-                    throw new PrismException.RangeOutOfBounds("Sample rate must be non-negative: " + sampleRate);
+                    throw new PrismException.Internal("CustomBackend.getSampleRate() returned negative value: " + sampleRate);
                 }
-                outSampleRate.reinterpret(prism_h.C_LONG_LONG.byteSize()).set(prism_h.C_LONG_LONG, 0, sampleRate);
+                PrismNative.writeSizeT(outSampleRate.reinterpret(PrismNative.C_SIZE_T.byteSize()), 0, sampleRate);
             });
         }
 
         private int onGetBitDepth(MemorySegment instancePtr, MemorySegment outBitDepth) {
-            return runGuarded(() -> {
+            return runGuarded("getBitDepth", () -> {
                 int bitDepth = requireInstance(instancePtr).backend.getBitDepth();
                 if (bitDepth < 0) {
-                    throw new PrismException.RangeOutOfBounds("Bit depth must be non-negative: " + bitDepth);
+                    throw new PrismException.Internal("CustomBackend.getBitDepth() returned negative value: " + bitDepth);
                 }
-                outBitDepth.reinterpret(prism_h.C_LONG_LONG.byteSize()).set(prism_h.C_LONG_LONG, 0, bitDepth);
+                PrismNative.writeSizeT(outBitDepth.reinterpret(PrismNative.C_SIZE_T.byteSize()), 0, bitDepth);
             });
         }
 
-        private static int runGuarded(Runnable action) {
+        private static int toVoiceIndex(long voiceId) {
+            if (voiceId < 0L || voiceId > Integer.MAX_VALUE) {
+                throw new PrismException.RangeOutOfBounds("Voice index out of range: " + Long.toUnsignedString(voiceId));
+            }
+            return (int) voiceId;
+        }
+
+        private static int runGuarded(String operation, Runnable action) {
             try {
                 action.run();
-                return prism_h.PRISM_OK();
+                return PrismError.OK.code();
             } catch (PrismException pe) {
                 return pe.getCode();
             } catch (UnsupportedOperationException e) {
-                return prism_h.PRISM_ERROR_NOT_IMPLEMENTED();
-            } catch (IndexOutOfBoundsException | ArithmeticException e) {
-                return prism_h.PRISM_ERROR_RANGE_OUT_OF_BOUNDS();
+                return PrismError.NOT_IMPLEMENTED.code();
+            } catch (IndexOutOfBoundsException e) {
+                return PrismError.RANGE_OUT_OF_BOUNDS.code();
             } catch (IllegalArgumentException e) {
-                return prism_h.PRISM_ERROR_INVALID_PARAM();
-            } catch (Throwable ignored) {
-                return prism_h.PRISM_ERROR_INTERNAL();
+                return PrismError.INVALID_PARAM.code();
+            } catch (OutOfMemoryError oom) {
+                LOG.log(System.Logger.Level.ERROR, "CustomBackend." + operation + "() ran out of memory", oom);
+                return PrismError.MEMORY_FAILURE.code();
+            } catch (Throwable t) {
+                LOG.log(System.Logger.Level.ERROR, "Uncaught exception in CustomBackend." + operation + "()", t);
+                return PrismError.INTERNAL.code();
             }
         }
 

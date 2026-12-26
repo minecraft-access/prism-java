@@ -3,16 +3,32 @@ package org.mcaccess.prism;
 /**
  * Interface for implementing custom speech or screen reader backends in Java.
  * <p>
- * Register a factory with {@link RegistryBuilder#addBackend(String, int, BackendFeatures, java.util.function.Supplier)},
- * freeze the registry, and pass it to {@link Context.Builder#withRegistry(Registry)}.
+ * Register implementations with {@link RegistryBuilder#addBackend}, freeze the registry,
+ * and bind it to a {@link Context}.
  * <p>
- * Override only the operations whose corresponding feature bits are declared in the
- * {@link BackendFeatures} passed at registration time. Unimplemented methods default to
- * throwing {@link PrismException.NotImplemented}.
+ * Capability bits ({@code BIT_SUPPORTS_*}) are automatically derived from the methods
+ * overridden by the registered concrete class relative to {@code CustomBackend}. Non-method
+ * metadata bits (such as {@link BackendFeatures#BIT_IS_SCREEN_READER},
+ * {@link BackendFeatures#BIT_IS_SPEECH_ENGINE}, {@link BackendFeatures#BIT_REQUIRES_EXPLICIT_SELECTION},
+ * and silence-trimming flags) may be supplied as {@code extraFeatures} at registration time.
+ * <p>
+ * <strong>Lifecycle &amp; threading notes:</strong>
+ * <ul>
+ *     <li>PRISM's background availability poll thread may construct instances of this class,
+ *         call {@link #isSupported()} on that thread <em>without</em> calling {@link #initialize()},
+ *         and later invoke {@link #close()} on uninitialized instances.</li>
+ *     <li>Methods of a single instance are never called concurrently by PRISM, provided callers
+ *         obey PRISM's single-threaded backend contract, but distinct instances may be called
+ *         concurrently from different threads; any shared state must be synchronized.</li>
+ * </ul>
  */
 public interface CustomBackend extends AutoCloseable {
     /**
      * Reports whether this backend is supported at runtime on the current system.
+     * <p>
+     * May be called before {@link #initialize()} and from PRISM's background availability
+     * polling thread; implementations must not assume initialization has occurred and should
+     * return quickly without blocking.
      *
      * @return {@code true} if supported, {@code false} otherwise
      */
@@ -22,6 +38,8 @@ public interface CustomBackend extends AutoCloseable {
 
     /**
      * Initializes this backend instance before speech or query operations are called.
+     * Implementations whose underlying service is unavailable should throw
+     * {@link PrismException.BackendNotAvailable}.
      */
     default void initialize() {
     }
@@ -37,7 +55,10 @@ public interface CustomBackend extends AutoCloseable {
     }
 
     /**
-     * Synthesizes text to PCM floating-point audio samples delivered via {@code callback}.
+     * Synthesizes text to PCM floating-point audio samples delivered synchronously via {@code callback}.
+     * <p>
+     * All invocations of {@code callback} must occur before this method returns; retaining or
+     * invoking {@code callback} after returning is forbidden and will throw {@link IllegalStateException}.
      *
      * @param text     text to synthesize
      * @param callback audio sample consumer
@@ -159,17 +180,17 @@ public interface CustomBackend extends AutoCloseable {
     /**
      * Returns the number of available voices.
      *
-     * @return voice count
+     * @return non-negative voice count
      */
-    default int countVoices() {
-        throw new PrismException.NotImplemented("countVoices is not implemented");
+    default int getVoicesCount() {
+        throw new PrismException.NotImplemented("getVoicesCount is not implemented");
     }
 
     /**
      * Returns the name of the voice at the given index.
      *
      * @param voiceIndex 0-based voice index
-     * @return voice name (must not contain NUL characters)
+     * @return non-null voice name (must not contain NUL characters)
      */
     default String getVoiceName(int voiceIndex) {
         throw new PrismException.NotImplemented("getVoiceName is not implemented");
@@ -179,7 +200,7 @@ public interface CustomBackend extends AutoCloseable {
      * Returns the BCP-47 language tag of the voice at the given index.
      *
      * @param voiceIndex 0-based voice index
-     * @return voice language tag (must not contain NUL characters)
+     * @return non-null voice language tag (must not contain NUL characters)
      */
     default String getVoiceLanguage(int voiceIndex) {
         throw new PrismException.NotImplemented("getVoiceLanguage is not implemented");
@@ -206,7 +227,7 @@ public interface CustomBackend extends AutoCloseable {
     /**
      * Returns the number of audio channels produced by this backend.
      *
-     * @return channel count
+     * @return non-negative channel count
      */
     default int getChannels() {
         throw new PrismException.NotImplemented("getChannels is not implemented");
@@ -215,16 +236,16 @@ public interface CustomBackend extends AutoCloseable {
     /**
      * Returns the audio sample rate in Hz.
      *
-     * @return sample rate in Hz
+     * @return non-negative sample rate in Hz
      */
     default int getSampleRate() {
         throw new PrismException.NotImplemented("getSampleRate is not implemented");
     }
 
     /**
-     * Returns the audio bit depth.
+     * Returns the native audio bit depth.
      *
-     * @return bit depth
+     * @return non-negative bit depth
      */
     default int getBitDepth() {
         throw new PrismException.NotImplemented("getBitDepth is not implemented");
@@ -232,6 +253,9 @@ public interface CustomBackend extends AutoCloseable {
 
     /**
      * Releases any resources held by this backend instance when destroyed by PRISM.
+     * <p>
+     * Note that this method may be called on an instance whose {@link #initialize()} method
+     * was never called (for example, instances created by PRISM's availability poll thread).
      */
     @Override
     default void close() {

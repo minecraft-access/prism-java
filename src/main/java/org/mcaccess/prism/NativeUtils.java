@@ -4,6 +4,7 @@ import org.mcaccess.prism.natives.NativeLoader;
 
 import java.lang.foreign.MemorySegment;
 import java.lang.ref.Cleaner;
+import java.nio.file.Path;
 
 /**
  * Internal utilities shared across the PRISM Java wrapper classes.
@@ -16,6 +17,10 @@ final class NativeUtils {
 
     static void ensureLoaded() {
         NativeLoader.load();
+    }
+
+    static void loadFrom(Path libraryPath) {
+        NativeLoader.load(libraryPath);
     }
 
     static boolean isNull(MemorySegment ptr) {

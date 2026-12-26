@@ -7,200 +7,192 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class RegistryTest {
 
+    public static final class MinimalSpeakBackend implements CustomBackend {
+        @Override
+        public void speak(String text, boolean interrupt) {
+        }
+    }
+
     @Test
-    void testCustomBackendFullLifecycleAndOperations() {
+    void testCustomBackendAutoDerivedFeaturesAndFullLifecycle() {
         AtomicBoolean initialized = new AtomicBoolean(false);
         AtomicBoolean closed = new AtomicBoolean(false);
         List<String> spoken = new ArrayList<>();
         List<String> brailled = new ArrayList<>();
         List<String> output = new ArrayList<>();
 
-        BackendFeatures declaredFeatures = BackendFeatures.of(
+        class FullTestBackend implements CustomBackend {
+            private boolean speaking = false;
+            private boolean paused = false;
+            private float volume = 0.75f;
+            private float rate = 0.5f;
+            private float pitch = 0.5f;
+            private int voice = 0;
+
+            @Override
+            public void initialize() {
+                initialized.set(true);
+            }
+
+            @Override
+            public void speak(String text, boolean interrupt) {
+                if ("fail-speak".equals(text)) {
+                    throw new PrismException.SpeakFailure("simulated speak error");
+                }
+                spoken.add(text + ":" + interrupt);
+                speaking = true;
+                paused = false;
+            }
+
+            @Override
+            public void speakToMemory(String text, AudioCallback callback) {
+                callback.onAudioData(new float[]{0.25f, -0.5f, 0.75f}, 1, 22050);
+            }
+
+            @Override
+            public void braille(String text) {
+                brailled.add(text);
+            }
+
+            @Override
+            public void output(String text, boolean interrupt) {
+                output.add(text + ":" + interrupt);
+            }
+
+            @Override
+            public void stop() {
+                speaking = false;
+                paused = false;
+            }
+
+            @Override
+            public void pause() {
+                paused = true;
+            }
+
+            @Override
+            public void resume() {
+                paused = false;
+            }
+
+            @Override
+            public boolean isSpeaking() {
+                return speaking && !paused;
+            }
+
+            @Override
+            public void setVolume(float volume) {
+                this.volume = volume;
+            }
+
+            @Override
+            public float getVolume() {
+                return volume;
+            }
+
+            @Override
+            public void setRate(float rate) {
+                this.rate = rate;
+            }
+
+            @Override
+            public float getRate() {
+                return rate;
+            }
+
+            @Override
+            public void setPitch(float pitch) {
+                this.pitch = pitch;
+            }
+
+            @Override
+            public float getPitch() {
+                return pitch;
+            }
+
+            @Override
+            public void refreshVoices() {
+            }
+
+            @Override
+            public int getVoicesCount() {
+                return 2;
+            }
+
+            @Override
+            public String getVoiceName(int voiceIndex) {
+                return switch (voiceIndex) {
+                    case 0 -> "Voice Alpha";
+                    case 1 -> "Voice Beta";
+                    default -> throw new PrismException.VoiceNotFound("Unknown voice " + voiceIndex);
+                };
+            }
+
+            @Override
+            public String getVoiceLanguage(int voiceIndex) {
+                return switch (voiceIndex) {
+                    case 0 -> "en-US";
+                    case 1 -> "ja-JP";
+                    default -> throw new PrismException.VoiceNotFound("Unknown voice " + voiceIndex);
+                };
+            }
+
+            @Override
+            public void setVoice(int voiceIndex) {
+                if (voiceIndex < 0 || voiceIndex >= 2) {
+                    throw new PrismException.VoiceNotFound("Unknown voice " + voiceIndex);
+                }
+                this.voice = voiceIndex;
+            }
+
+            @Override
+            public int getVoice() {
+                return voice;
+            }
+
+            @Override
+            public int getChannels() {
+                return 1;
+            }
+
+            @Override
+            public int getSampleRate() {
+                return 22050;
+            }
+
+            @Override
+            public int getBitDepth() {
+                return 32;
+            }
+
+            @Override
+            public void close() {
+                closed.set(true);
+            }
+        }
+
+        BackendFeatures extraFeatures = BackendFeatures.of(
                 BackendFeatures.BIT_IS_SPEECH_ENGINE,
-                BackendFeatures.BIT_REQUIRES_EXPLICIT_SELECTION,
-                BackendFeatures.BIT_SUPPORTS_SPEAK,
-                BackendFeatures.BIT_SUPPORTS_SPEAK_TO_MEMORY,
-                BackendFeatures.BIT_SUPPORTS_BRAILLE,
-                BackendFeatures.BIT_SUPPORTS_OUTPUT,
-                BackendFeatures.BIT_SUPPORTS_STOP,
-                BackendFeatures.BIT_SUPPORTS_PAUSE,
-                BackendFeatures.BIT_SUPPORTS_RESUME,
-                BackendFeatures.BIT_SUPPORTS_IS_SPEAKING,
-                BackendFeatures.BIT_SUPPORTS_SET_VOLUME,
-                BackendFeatures.BIT_SUPPORTS_GET_VOLUME,
-                BackendFeatures.BIT_SUPPORTS_SET_RATE,
-                BackendFeatures.BIT_SUPPORTS_GET_RATE,
-                BackendFeatures.BIT_SUPPORTS_SET_PITCH,
-                BackendFeatures.BIT_SUPPORTS_GET_PITCH,
-                BackendFeatures.BIT_SUPPORTS_REFRESH_VOICES,
-                BackendFeatures.BIT_SUPPORTS_COUNT_VOICES,
-                BackendFeatures.BIT_SUPPORTS_GET_VOICE_NAME,
-                BackendFeatures.BIT_SUPPORTS_GET_VOICE_LANGUAGE,
-                BackendFeatures.BIT_SUPPORTS_SET_VOICE,
-                BackendFeatures.BIT_SUPPORTS_GET_VOICE,
-                BackendFeatures.BIT_SUPPORTS_GET_CHANNELS,
-                BackendFeatures.BIT_SUPPORTS_GET_SAMPLE_RATE,
-                BackendFeatures.BIT_SUPPORTS_GET_BIT_DEPTH
+                BackendFeatures.BIT_REQUIRES_EXPLICIT_SELECTION
         );
 
         BackendId customId;
         Registry registry;
-        try (RegistryBuilder builder = Prism.createRegistryBuilder()) {
-            customId = builder.addBackend("Java Custom Test", 42, declaredFeatures, () -> new CustomBackend() {
-                private boolean speaking = false;
-                private boolean paused = false;
-                private float volume = 0.75f;
-                private float rate = 0.5f;
-                private float pitch = 0.5f;
-                private int voice = 0;
-
-                @Override
-                public void initialize() {
-                    initialized.set(true);
-                }
-
-                @Override
-                public void speak(String text, boolean interrupt) {
-                    if ("fail-speak".equals(text)) {
-                        throw new PrismException.SpeakFailure("simulated speak error");
-                    }
-                    spoken.add(text + ":" + interrupt);
-                    speaking = true;
-                    paused = false;
-                }
-
-                @Override
-                public void speakToMemory(String text, AudioCallback callback) {
-                    callback.onAudioData(new float[]{0.25f, -0.5f, 0.75f}, 1, 22050);
-                }
-
-                @Override
-                public void braille(String text) {
-                    brailled.add(text);
-                }
-
-                @Override
-                public void output(String text, boolean interrupt) {
-                    output.add(text + ":" + interrupt);
-                }
-
-                @Override
-                public void stop() {
-                    speaking = false;
-                    paused = false;
-                }
-
-                @Override
-                public void pause() {
-                    paused = true;
-                }
-
-                @Override
-                public void resume() {
-                    paused = false;
-                }
-
-                @Override
-                public boolean isSpeaking() {
-                    return speaking && !paused;
-                }
-
-                @Override
-                public void setVolume(float volume) {
-                    this.volume = volume;
-                }
-
-                @Override
-                public float getVolume() {
-                    return volume;
-                }
-
-                @Override
-                public void setRate(float rate) {
-                    this.rate = rate;
-                }
-
-                @Override
-                public float getRate() {
-                    return rate;
-                }
-
-                @Override
-                public void setPitch(float pitch) {
-                    this.pitch = pitch;
-                }
-
-                @Override
-                public float getPitch() {
-                    return pitch;
-                }
-
-                @Override
-                public void refreshVoices() {
-                }
-
-                @Override
-                public int countVoices() {
-                    return 2;
-                }
-
-                @Override
-                public String getVoiceName(int voiceIndex) {
-                    return switch (voiceIndex) {
-                        case 0 -> "Voice Alpha";
-                        case 1 -> "Voice Beta";
-                        default -> throw new PrismException.VoiceNotFound("Unknown voice " + voiceIndex);
-                    };
-                }
-
-                @Override
-                public String getVoiceLanguage(int voiceIndex) {
-                    return switch (voiceIndex) {
-                        case 0 -> "en-US";
-                        case 1 -> "ja-JP";
-                        default -> throw new PrismException.VoiceNotFound("Unknown voice " + voiceIndex);
-                    };
-                }
-
-                @Override
-                public void setVoice(int voiceIndex) {
-                    if (voiceIndex < 0 || voiceIndex >= 2) {
-                        throw new PrismException.VoiceNotFound("Unknown voice " + voiceIndex);
-                    }
-                    this.voice = voiceIndex;
-                }
-
-                @Override
-                public int getVoice() {
-                    return voice;
-                }
-
-                @Override
-                public int getChannels() {
-                    return 1;
-                }
-
-                @Override
-                public int getSampleRate() {
-                    return 22050;
-                }
-
-                @Override
-                public int getBitDepth() {
-                    return 32;
-                }
-
-                @Override
-                public void close() {
-                    closed.set(true);
-                }
-            });
+        try (RegistryBuilder builder = new RegistryBuilder()) {
+            customId = builder.addBackend(
+                    "Java Custom Test",
+                    42,
+                    FullTestBackend.class,
+                    extraFeatures,
+                    FullTestBackend::new
+            );
 
             assertThat(customId.isValid()).isTrue();
             assertThat(customId.isKnown()).isFalse();
@@ -210,8 +202,7 @@ class RegistryTest {
             assertThatThrownBy(builder::freeze).isInstanceOf(IllegalStateException.class);
         }
 
-        // Context retains its own native reference to Registry, so closing registry early is safe.
-        try (Context ctx = Prism.createContext(registry)) {
+        try (Context ctx = new Context(registry)) {
             registry.close();
             assertThat(registry.isClosed()).isTrue();
 
@@ -256,18 +247,20 @@ class RegistryTest {
 
                 backend.refreshVoices();
                 assertThat(backend.getVoicesCount()).isEqualTo(2);
-                assertThat(backend.getVoiceName(0)).isEqualTo("Voice Alpha");
-                assertThat(backend.getVoiceName(1)).isEqualTo("Voice Beta");
-                assertThat(backend.getVoiceLanguage(0)).isEqualTo("en-US");
-                assertThat(backend.getVoiceLanguage(1)).isEqualTo("ja-JP");
+                assertThat(backend.getVoices()).containsExactly(
+                        new Voice(0, "Voice Alpha", "en-US"),
+                        new Voice(1, "Voice Beta", "ja-JP")
+                );
+                assertThat(backend.findVoice("beta")).contains(new Voice(1, "Voice Beta", "ja-JP"));
+                assertThat(backend.findVoiceByLanguage("ja")).contains(new Voice(1, "Voice Beta", "ja-JP"));
                 backend.setVoice(1);
                 assertThat(backend.getVoice()).isEqualTo(1);
                 assertThatThrownBy(() -> backend.getVoiceName(5))
                         .isInstanceOf(PrismException.VoiceNotFound.class);
+                assertThatThrownBy(() -> backend.getVoiceName(-1))
+                        .isInstanceOf(PrismException.RangeOutOfBounds.class);
 
-                assertThat(backend.getChannels()).isEqualTo(1);
-                assertThat(backend.getSampleRate()).isEqualTo(22050);
-                assertThat(backend.getBitDepth()).isEqualTo(32);
+                assertThat(backend.getAudioFormat()).isEqualTo(new AudioFormat(1, 22050, 32));
 
                 AtomicInteger receivedSamples = new AtomicInteger();
                 List<Float> pcm = new ArrayList<>();
@@ -282,6 +275,11 @@ class RegistryTest {
                 assertThat(receivedSamples.get()).isEqualTo(3);
                 assertThat(pcm).containsExactly(0.25f, -0.5f, 0.75f);
 
+                AudioData buffered = backend.speakToMemory("wave");
+                assertThat(buffered.samples()).containsExactly(0.25f, -0.5f, 0.75f);
+                assertThat(buffered.channels()).isEqualTo(1);
+                assertThat(buffered.sampleRate()).isEqualTo(22050);
+
                 assertThatThrownBy(() -> backend.speak("fail-speak", false))
                         .isInstanceOf(PrismException.SpeakFailure.class);
             }
@@ -290,18 +288,106 @@ class RegistryTest {
     }
 
     @Test
+    void testNoArgConstructorAndPartialFeatureDerivation() {
+        BackendId id;
+        Registry registry;
+        try (RegistryBuilder builder = new RegistryBuilder()) {
+            id = builder.addBackend(
+                    "Minimal Java Backend",
+                    5,
+                    MinimalSpeakBackend.class,
+                    BackendFeatures.of(BackendFeatures.BIT_REQUIRES_EXPLICIT_SELECTION)
+            );
+            registry = builder.freeze();
+        }
+
+        try (registry; Context ctx = new Context(registry); Backend backend = ctx.create(id)) {
+            BackendFeatures features = backend.getFeatures();
+            assertThat(features.supportsSpeak()).isTrue();
+            assertThat(features.supportsBraille()).isFalse();
+            assertThat(features.supportsStop()).isFalse();
+            assertThat(features.requiresExplicitSelection()).isTrue();
+
+            backend.speak("ok");
+            assertThatThrownBy(() -> backend.braille("unsupported"))
+                    .isInstanceOf(PrismException.NotImplemented.class);
+            assertThatThrownBy(() -> backend.setVoice(-1))
+                    .isInstanceOf(PrismException.NotImplemented.class);
+            assertThatThrownBy(() -> backend.getVoiceName(-1))
+                    .isInstanceOf(PrismException.NotImplemented.class);
+        }
+    }
+
+    @Test
+    void testPostReturnAudioCallbackAndDefectiveBackendGuard() {
+        AtomicReference<AudioCallback> leakedCallback = new AtomicReference<>();
+
+        class LeakyBackend implements CustomBackend {
+            @Override
+            public void speakToMemory(String text, AudioCallback callback) {
+                leakedCallback.set(callback);
+            }
+
+            @Override
+            public int getVoicesCount() {
+                return -5;
+            }
+        }
+
+        BackendId id;
+        Registry registry;
+        try (RegistryBuilder builder = new RegistryBuilder()) {
+            id = builder.addBackend(
+                    "Leaky Backend",
+                    5,
+                    LeakyBackend.class,
+                    BackendFeatures.of(BackendFeatures.BIT_REQUIRES_EXPLICIT_SELECTION),
+                    LeakyBackend::new
+            );
+            registry = builder.freeze();
+        }
+
+        try (registry; Context ctx = new Context(registry); Backend backend = ctx.create(id)) {
+            backend.speakToMemory("hello", (s, ch, sr) -> {});
+            assertThat(leakedCallback.get()).isNotNull();
+            assertThatThrownBy(() -> leakedCallback.get().onAudioData(new float[]{0.0f}, 1, 16000))
+                    .isInstanceOf(IllegalStateException.class);
+            assertThatThrownBy(backend::getVoicesCount)
+                    .isInstanceOf(PrismException.Internal.class);
+        }
+    }
+
+    @Test
     void testRegistryBuilderValidationAndLibraryErrors() {
-        try (RegistryBuilder builder = Prism.createRegistryBuilder()) {
+        try (RegistryBuilder builder = new RegistryBuilder()) {
             assertThatThrownBy(() -> builder.addLibrary(Path.of("nonexistent-prism-plugin-file.dll"), -1))
                     .isInstanceOf(IllegalArgumentException.class);
             assertThatThrownBy(() -> builder.addLibrary(Path.of("nonexistent-prism-plugin-file.dll")))
                     .isInstanceOf(PrismException.LibraryLoadFailed.class);
 
+            assertThatThrownBy(() -> builder.addBackend("NegPriority", -1, MinimalSpeakBackend.class))
+                    .isInstanceOf(IllegalArgumentException.class);
+
+            // Method-derived bits must not be passed in extraFeatures
+            assertThatThrownBy(() -> builder.addBackend(
+                    "ManualMethodBit",
+                    10,
+                    MinimalSpeakBackend.class,
+                    BackendFeatures.of(BackendFeatures.BIT_SUPPORTS_SPEAK)
+            )).isInstanceOf(IllegalArgumentException.class);
+
+            assertThatThrownBy(() -> builder.addBackend(
+                    "ManualRuntimeBit",
+                    10,
+                    MinimalSpeakBackend.class,
+                    BackendFeatures.of(BackendFeatures.BIT_IS_SUPPORTED_AT_RUNTIME)
+            )).isInstanceOf(IllegalArgumentException.class);
+
             BackendFeatures conflicting = BackendFeatures.of(
                     BackendFeatures.BIT_IS_SCREEN_READER,
                     BackendFeatures.BIT_IS_SPEECH_ENGINE
             );
-            assertThatThrownBy(() -> builder.addBackend("BadBackend", 10, conflicting, () -> new CustomBackend() {}))
+            assertThatThrownBy(() -> builder.addBackend("BadBackend", 10, MinimalSpeakBackend.class, conflicting))
                     .isInstanceOf(PrismException.InvalidParam.class);
         }
     }

@@ -1,7 +1,5 @@
 package org.mcaccess.prism;
 
-import org.mcaccess.prism.natives.prism_h;
-
 /**
  * Forward-compatible value type representing the 64-bit feature bitmask of a PRISM backend.
  * <p>
@@ -9,74 +7,99 @@ import org.mcaccess.prism.natives.prism_h;
  * losslessly while allowing new feature queries to be added without breaking source or
  * binary compatibility.
  *
- * @param rawBits 64-bit native PRISM feature flags bitmask
+ * @param bits 64-bit native PRISM feature flags bitmask
  */
-public record BackendFeatures(long rawBits) {
+public record BackendFeatures(long bits) {
     /** Empty feature set with no bits set. */
     public static final BackendFeatures EMPTY = new BackendFeatures(0L);
 
     /** Bitmask indicating the backend is supported at runtime. */
-    public static final long BIT_IS_SUPPORTED_AT_RUNTIME = prism_h.PRISM_BACKEND_IS_SUPPORTED_AT_RUNTIME();
+    public static final long BIT_IS_SUPPORTED_AT_RUNTIME = 1L << 0;
     /** Bitmask indicating the backend supports speaking aloud. */
-    public static final long BIT_SUPPORTS_SPEAK = prism_h.PRISM_BACKEND_SUPPORTS_SPEAK();
+    public static final long BIT_SUPPORTS_SPEAK = 1L << 2;
     /** Bitmask indicating the backend supports synthesizing speech to memory. */
-    public static final long BIT_SUPPORTS_SPEAK_TO_MEMORY = prism_h.PRISM_BACKEND_SUPPORTS_SPEAK_TO_MEMORY();
+    public static final long BIT_SUPPORTS_SPEAK_TO_MEMORY = 1L << 3;
     /** Bitmask indicating the backend supports Braille output. */
-    public static final long BIT_SUPPORTS_BRAILLE = prism_h.PRISM_BACKEND_SUPPORTS_BRAILLE();
+    public static final long BIT_SUPPORTS_BRAILLE = 1L << 4;
     /** Bitmask indicating the backend supports combined speech and Braille output. */
-    public static final long BIT_SUPPORTS_OUTPUT = prism_h.PRISM_BACKEND_SUPPORTS_OUTPUT();
+    public static final long BIT_SUPPORTS_OUTPUT = 1L << 5;
     /** Bitmask indicating the backend supports querying speaking status. */
-    public static final long BIT_SUPPORTS_IS_SPEAKING = prism_h.PRISM_BACKEND_SUPPORTS_IS_SPEAKING();
+    public static final long BIT_SUPPORTS_IS_SPEAKING = 1L << 6;
     /** Bitmask indicating the backend supports stopping speech. */
-    public static final long BIT_SUPPORTS_STOP = prism_h.PRISM_BACKEND_SUPPORTS_STOP();
+    public static final long BIT_SUPPORTS_STOP = 1L << 7;
     /** Bitmask indicating the backend supports pausing speech. */
-    public static final long BIT_SUPPORTS_PAUSE = prism_h.PRISM_BACKEND_SUPPORTS_PAUSE();
+    public static final long BIT_SUPPORTS_PAUSE = 1L << 8;
     /** Bitmask indicating the backend supports resuming paused speech. */
-    public static final long BIT_SUPPORTS_RESUME = prism_h.PRISM_BACKEND_SUPPORTS_RESUME();
+    public static final long BIT_SUPPORTS_RESUME = 1L << 9;
     /** Bitmask indicating the backend supports setting volume. */
-    public static final long BIT_SUPPORTS_SET_VOLUME = prism_h.PRISM_BACKEND_SUPPORTS_SET_VOLUME();
+    public static final long BIT_SUPPORTS_SET_VOLUME = 1L << 10;
     /** Bitmask indicating the backend supports getting volume. */
-    public static final long BIT_SUPPORTS_GET_VOLUME = prism_h.PRISM_BACKEND_SUPPORTS_GET_VOLUME();
+    public static final long BIT_SUPPORTS_GET_VOLUME = 1L << 11;
     /** Bitmask indicating the backend supports setting speech rate. */
-    public static final long BIT_SUPPORTS_SET_RATE = prism_h.PRISM_BACKEND_SUPPORTS_SET_RATE();
+    public static final long BIT_SUPPORTS_SET_RATE = 1L << 12;
     /** Bitmask indicating the backend supports getting speech rate. */
-    public static final long BIT_SUPPORTS_GET_RATE = prism_h.PRISM_BACKEND_SUPPORTS_GET_RATE();
+    public static final long BIT_SUPPORTS_GET_RATE = 1L << 13;
     /** Bitmask indicating the backend supports setting speech pitch. */
-    public static final long BIT_SUPPORTS_SET_PITCH = prism_h.PRISM_BACKEND_SUPPORTS_SET_PITCH();
+    public static final long BIT_SUPPORTS_SET_PITCH = 1L << 14;
     /** Bitmask indicating the backend supports getting speech pitch. */
-    public static final long BIT_SUPPORTS_GET_PITCH = prism_h.PRISM_BACKEND_SUPPORTS_GET_PITCH();
+    public static final long BIT_SUPPORTS_GET_PITCH = 1L << 15;
     /** Bitmask indicating the backend supports refreshing voices. */
-    public static final long BIT_SUPPORTS_REFRESH_VOICES = prism_h.PRISM_BACKEND_SUPPORTS_REFRESH_VOICES();
+    public static final long BIT_SUPPORTS_REFRESH_VOICES = 1L << 16;
     /** Bitmask indicating the backend supports counting voices. */
-    public static final long BIT_SUPPORTS_COUNT_VOICES = prism_h.PRISM_BACKEND_SUPPORTS_COUNT_VOICES();
+    public static final long BIT_SUPPORTS_COUNT_VOICES = 1L << 17;
     /** Bitmask indicating the backend supports querying voice names. */
-    public static final long BIT_SUPPORTS_GET_VOICE_NAME = prism_h.PRISM_BACKEND_SUPPORTS_GET_VOICE_NAME();
+    public static final long BIT_SUPPORTS_GET_VOICE_NAME = 1L << 18;
     /** Bitmask indicating the backend supports querying voice languages. */
-    public static final long BIT_SUPPORTS_GET_VOICE_LANGUAGE = prism_h.PRISM_BACKEND_SUPPORTS_GET_VOICE_LANGUAGE();
+    public static final long BIT_SUPPORTS_GET_VOICE_LANGUAGE = 1L << 19;
     /** Bitmask indicating the backend supports getting the active voice. */
-    public static final long BIT_SUPPORTS_GET_VOICE = prism_h.PRISM_BACKEND_SUPPORTS_GET_VOICE();
+    public static final long BIT_SUPPORTS_GET_VOICE = 1L << 20;
     /** Bitmask indicating the backend supports setting the active voice. */
-    public static final long BIT_SUPPORTS_SET_VOICE = prism_h.PRISM_BACKEND_SUPPORTS_SET_VOICE();
+    public static final long BIT_SUPPORTS_SET_VOICE = 1L << 21;
     /** Bitmask indicating the backend supports querying audio channel count. */
-    public static final long BIT_SUPPORTS_GET_CHANNELS = prism_h.PRISM_BACKEND_SUPPORTS_GET_CHANNELS();
+    public static final long BIT_SUPPORTS_GET_CHANNELS = 1L << 22;
     /** Bitmask indicating the backend supports querying audio sample rate. */
-    public static final long BIT_SUPPORTS_GET_SAMPLE_RATE = prism_h.PRISM_BACKEND_SUPPORTS_GET_SAMPLE_RATE();
+    public static final long BIT_SUPPORTS_GET_SAMPLE_RATE = 1L << 23;
     /** Bitmask indicating the backend supports querying audio bit depth. */
-    public static final long BIT_SUPPORTS_GET_BIT_DEPTH = prism_h.PRISM_BACKEND_SUPPORTS_GET_BIT_DEPTH();
+    public static final long BIT_SUPPORTS_GET_BIT_DEPTH = 1L << 24;
     /** Bitmask indicating the backend trims silence when speaking aloud. */
-    public static final long BIT_PERFORMS_SILENCE_TRIMMING_ON_SPEAK = prism_h.PRISM_BACKEND_PERFORMS_SILENCE_TRIMMING_ON_SPEAK();
+    public static final long BIT_PERFORMS_SILENCE_TRIMMING_ON_SPEAK = 1L << 25;
     /** Bitmask indicating the backend trims silence when synthesizing to memory. */
-    public static final long BIT_PERFORMS_SILENCE_TRIMMING_ON_SPEAK_TO_MEMORY = prism_h.PRISM_BACKEND_PERFORMS_SILENCE_TRIMMING_ON_SPEAK_TO_MEMORY();
-    /** Bitmask indicating the backend supports SSML in {@code speak}. */
-    public static final long BIT_SUPPORTS_SPEAK_SSML = prism_h.PRISM_BACKEND_SUPPORTS_SPEAK_SSML();
-    /** Bitmask indicating the backend supports SSML in {@code speakToMemory}. */
-    public static final long BIT_SUPPORTS_SPEAK_TO_MEMORY_SSML = prism_h.PRISM_BACKEND_SUPPORTS_SPEAK_TO_MEMORY_SSML();
+    public static final long BIT_PERFORMS_SILENCE_TRIMMING_ON_SPEAK_TO_MEMORY = 1L << 26;
+    /** Reserved: bitmask indicating the backend supports SSML in {@code speak}. */
+    public static final long BIT_SUPPORTS_SPEAK_SSML = 1L << 27;
+    /** Reserved: bitmask indicating the backend supports SSML in {@code speakToMemory}. */
+    public static final long BIT_SUPPORTS_SPEAK_TO_MEMORY_SSML = 1L << 28;
     /** Bitmask indicating the backend sends messages to a screen reader. */
-    public static final long BIT_IS_SCREEN_READER = prism_h.PRISM_BACKEND_IS_SCREEN_READER();
+    public static final long BIT_IS_SCREEN_READER = 1L << 56;
     /** Bitmask indicating the backend synthesizes speech without a screen reader. */
-    public static final long BIT_IS_SPEECH_ENGINE = prism_h.PRISM_BACKEND_IS_SPEECH_ENGINE();
+    public static final long BIT_IS_SPEECH_ENGINE = 1L << 57;
     /** Bitmask indicating the backend requires explicit selection and is excluded from automatic best-backend selection. */
-    public static final long BIT_REQUIRES_EXPLICIT_SELECTION = prism_h.PRISM_BACKEND_REQUIRES_EXPLICIT_SELECTION();
+    public static final long BIT_REQUIRES_EXPLICIT_SELECTION = 1L << 58;
+
+    static final long METHOD_DERIVED_MASK =
+            BIT_SUPPORTS_SPEAK
+                    | BIT_SUPPORTS_SPEAK_TO_MEMORY
+                    | BIT_SUPPORTS_BRAILLE
+                    | BIT_SUPPORTS_OUTPUT
+                    | BIT_SUPPORTS_IS_SPEAKING
+                    | BIT_SUPPORTS_STOP
+                    | BIT_SUPPORTS_PAUSE
+                    | BIT_SUPPORTS_RESUME
+                    | BIT_SUPPORTS_SET_VOLUME
+                    | BIT_SUPPORTS_GET_VOLUME
+                    | BIT_SUPPORTS_SET_RATE
+                    | BIT_SUPPORTS_GET_RATE
+                    | BIT_SUPPORTS_SET_PITCH
+                    | BIT_SUPPORTS_GET_PITCH
+                    | BIT_SUPPORTS_REFRESH_VOICES
+                    | BIT_SUPPORTS_COUNT_VOICES
+                    | BIT_SUPPORTS_GET_VOICE_NAME
+                    | BIT_SUPPORTS_GET_VOICE_LANGUAGE
+                    | BIT_SUPPORTS_GET_VOICE
+                    | BIT_SUPPORTS_SET_VOICE
+                    | BIT_SUPPORTS_GET_CHANNELS
+                    | BIT_SUPPORTS_GET_SAMPLE_RATE
+                    | BIT_SUPPORTS_GET_BIT_DEPTH;
 
     /**
      * Constructs a {@link BackendFeatures} instance from a 64-bit native feature bitmask.
@@ -95,40 +118,31 @@ public record BackendFeatures(long rawBits) {
      * @return combined {@link BackendFeatures}
      */
     public static BackendFeatures of(long... masks) {
-        long bits = 0L;
+        long combined = 0L;
         for (long mask : masks) {
-            bits |= mask;
+            combined |= mask;
         }
-        return fromBits(bits);
+        return fromBits(combined);
     }
 
     /**
-     * Returns the raw 64-bit native feature bitmask.
+     * Checks whether <strong>all</strong> bits in {@code mask} are set.
      *
-     * @return 64-bit feature flags bitmask
-     */
-    public long toBits() {
-        return rawBits;
-    }
-
-    /**
-     * Checks whether any bit in {@code mask} is set.
-     *
-     * @param mask bitmask to test
-     * @return {@code true} if {@code (rawBits & mask) != 0}
+     * @param mask single bit or combined bitmask to test
+     * @return {@code true} if {@code (bits & mask) == mask}
      */
     public boolean has(long mask) {
-        return (rawBits & mask) != 0L;
+        return (bits & mask) == mask;
     }
 
     /**
-     * Checks whether all bits in {@code mask} are set.
+     * Checks whether <strong>any</strong> bit in {@code mask} is set.
      *
      * @param mask bitmask to test
-     * @return {@code true} if {@code (rawBits & mask) == mask}
+     * @return {@code true} if {@code (bits & mask) != 0}
      */
-    public boolean hasAll(long mask) {
-        return (rawBits & mask) == mask;
+    public boolean hasAny(long mask) {
+        return (bits & mask) != 0L;
     }
 
     /**
@@ -138,7 +152,7 @@ public record BackendFeatures(long rawBits) {
      * @return updated {@link BackendFeatures}
      */
     public BackendFeatures with(long mask) {
-        return fromBits(rawBits | mask);
+        return fromBits(bits | mask);
     }
 
     /**
@@ -148,7 +162,7 @@ public record BackendFeatures(long rawBits) {
      * @return updated {@link BackendFeatures}
      */
     public BackendFeatures without(long mask) {
-        return fromBits(rawBits & ~mask);
+        return fromBits(bits & ~mask);
     }
 
     /** {@return whether the backend is supported at runtime on the current platform} */
@@ -281,12 +295,12 @@ public record BackendFeatures(long rawBits) {
         return has(BIT_PERFORMS_SILENCE_TRIMMING_ON_SPEAK_TO_MEMORY);
     }
 
-    /** {@return whether the backend supports SSML markup in {@code speak}} */
+    /** {@return reserved: whether the backend supports SSML markup in {@code speak}} */
     public boolean supportsSpeakSsml() {
         return has(BIT_SUPPORTS_SPEAK_SSML);
     }
 
-    /** {@return whether the backend supports SSML markup in {@code speakToMemory}} */
+    /** {@return reserved: whether the backend supports SSML markup in {@code speakToMemory}} */
     public boolean supportsSpeakToMemorySsml() {
         return has(BIT_SUPPORTS_SPEAK_TO_MEMORY_SSML);
     }

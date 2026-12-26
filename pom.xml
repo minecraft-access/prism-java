@@ -175,52 +175,6 @@
                 </executions>
             </plugin>
             <plugin>
-                <groupId>org.codehaus.mojo</groupId>
-                <artifactId>exec-maven-plugin</artifactId>
-                <version>3.8.0</version>
-                <executions>
-                    <execution>
-                        <phase>generate-sources</phase>
-                        <goals>
-                            <goal>exec</goal>
-                        </goals>
-                        <configuration>
-                            <executable>jextract</executable>
-                            <arguments>
-                                <argument>@${project.basedir}/jextract.args</argument>
-                                <argument>-I</argument>
-                                <argument>${prism}/include</argument>
-                                <argument>--header-class-name</argument>
-                                <argument>prism_h</argument>
-                                <argument>--output</argument>
-                                <argument>${project.build.directory}/generated-sources/jextract</argument>
-                                <argument>--target-package</argument>
-                                <argument>org.mcaccess.prism.natives</argument>
-                                <argument>${prism}/include/prism.h</argument>
-                            </arguments>
-                        </configuration>
-                    </execution>
-                </executions>
-            </plugin>
-            <plugin>
-                <groupId>org.codehaus.mojo</groupId>
-                <artifactId>build-helper-maven-plugin</artifactId>
-                <version>3.9.0</version>
-                <executions>
-                    <execution>
-                        <phase>generate-sources</phase>
-                        <goals>
-                            <goal>add-source</goal>
-                        </goals>
-                        <configuration>
-                            <sources>
-                                <source>${project.build.directory}/generated-sources/jextract</source>
-                            </sources>
-                        </configuration>
-                    </execution>
-                </executions>
-            </plugin>
-            <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-surefire-plugin</artifactId>
                 <version>3.7.0</version>

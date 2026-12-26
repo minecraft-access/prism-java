@@ -1,66 +1,79 @@
 package org.mcaccess.prism;
 
-import org.mcaccess.prism.natives.prism_h;
+import org.mcaccess.prism.natives.PrismNative;
 
 import java.lang.foreign.MemorySegment;
+import java.util.EnumMap;
 import java.util.Map;
+import java.util.Objects;
 import java.util.function.Function;
 
 /**
- * Base runtime exception for errors returned by the PRISM library.
+ * Abstract sealed base runtime exception for errors reported by the PRISM library.
+ * <p>
+ * Every instance is guaranteed to be one of the nested concrete subclasses corresponding
+ * to a {@link PrismError} value, enabling exhaustive {@code switch} pattern matching.
+ * Unrecognized numeric error codes from newer native PRISM libraries are reported as
+ * {@link Unknown} while preserving the raw numeric code via {@link #getCode()}.
  */
-public sealed class PrismException extends RuntimeException {
-    private static final Map<Integer, Function<String, PrismException>> ERROR_FACTORIES = Map.ofEntries(
-            Map.entry(prism_h.PRISM_ERROR_NOT_INITIALIZED(), NotInitialized::new),
-            Map.entry(prism_h.PRISM_ERROR_INVALID_PARAM(), InvalidParam::new),
-            Map.entry(prism_h.PRISM_ERROR_NOT_IMPLEMENTED(), NotImplemented::new),
-            Map.entry(prism_h.PRISM_ERROR_NO_VOICES(), NoVoices::new),
-            Map.entry(prism_h.PRISM_ERROR_VOICE_NOT_FOUND(), VoiceNotFound::new),
-            Map.entry(prism_h.PRISM_ERROR_SPEAK_FAILURE(), SpeakFailure::new),
-            Map.entry(prism_h.PRISM_ERROR_MEMORY_FAILURE(), MemoryFailure::new),
-            Map.entry(prism_h.PRISM_ERROR_RANGE_OUT_OF_BOUNDS(), RangeOutOfBounds::new),
-            Map.entry(prism_h.PRISM_ERROR_INTERNAL(), Internal::new),
-            Map.entry(prism_h.PRISM_ERROR_NOT_SPEAKING(), NotSpeaking::new),
-            Map.entry(prism_h.PRISM_ERROR_NOT_PAUSED(), NotPaused::new),
-            Map.entry(prism_h.PRISM_ERROR_ALREADY_PAUSED(), AlreadyPaused::new),
-            Map.entry(prism_h.PRISM_ERROR_INVALID_UTF8(), InvalidUtf8::new),
-            Map.entry(prism_h.PRISM_ERROR_INVALID_OPERATION(), InvalidOperation::new),
-            Map.entry(prism_h.PRISM_ERROR_ALREADY_INITIALIZED(), AlreadyInitialized::new),
-            Map.entry(prism_h.PRISM_ERROR_BACKEND_NOT_AVAILABLE(), BackendNotAvailable::new),
-            Map.entry(prism_h.PRISM_ERROR_UNKNOWN(), Unknown::new),
-            Map.entry(prism_h.PRISM_ERROR_INVALID_AUDIO_FORMAT(), InvalidAudioFormat::new),
-            Map.entry(prism_h.PRISM_ERROR_INTERNAL_BACKEND_LIMIT_EXCEEDED(), InternalBackendLimitExceeded::new),
-            Map.entry(prism_h.PRISM_ERROR_BACKEND_ENTERED_UNDEFINED_STATE(), BackendEnteredUndefinedState::new),
-            Map.entry(prism_h.PRISM_ERROR_LIBRARY_LOAD_FAILED(), LibraryLoadFailed::new),
-            Map.entry(prism_h.PRISM_ERROR_LIBRARY_INVALID(), LibraryInvalid::new),
-            Map.entry(prism_h.PRISM_ERROR_INCOMPATIBLE_ABI(), IncompatibleAbi::new)
-    );
+public abstract sealed class PrismException extends RuntimeException {
+    private static final Map<PrismError, Function<String, PrismException>> ERROR_FACTORIES;
 
-    /** Numeric PRISM error code. */
-    private final int code;
-
-    /**
-     * Constructs a {@link PrismException} with the given error message.
-     *
-     * @param message error description
-     */
-    public PrismException(String message) {
-        this(message, prism_h.PRISM_ERROR_UNKNOWN());
+    static {
+        EnumMap<PrismError, Function<String, PrismException>> map = new EnumMap<>(PrismError.class);
+        map.put(PrismError.NOT_INITIALIZED, NotInitialized::new);
+        map.put(PrismError.INVALID_PARAM, InvalidParam::new);
+        map.put(PrismError.NOT_IMPLEMENTED, NotImplemented::new);
+        map.put(PrismError.NO_VOICES, NoVoices::new);
+        map.put(PrismError.VOICE_NOT_FOUND, VoiceNotFound::new);
+        map.put(PrismError.SPEAK_FAILURE, SpeakFailure::new);
+        map.put(PrismError.MEMORY_FAILURE, MemoryFailure::new);
+        map.put(PrismError.RANGE_OUT_OF_BOUNDS, RangeOutOfBounds::new);
+        map.put(PrismError.INTERNAL, Internal::new);
+        map.put(PrismError.NOT_SPEAKING, NotSpeaking::new);
+        map.put(PrismError.NOT_PAUSED, NotPaused::new);
+        map.put(PrismError.ALREADY_PAUSED, AlreadyPaused::new);
+        map.put(PrismError.INVALID_UTF8, InvalidUtf8::new);
+        map.put(PrismError.INVALID_OPERATION, InvalidOperation::new);
+        map.put(PrismError.ALREADY_INITIALIZED, AlreadyInitialized::new);
+        map.put(PrismError.BACKEND_NOT_AVAILABLE, BackendNotAvailable::new);
+        map.put(PrismError.UNKNOWN, Unknown::new);
+        map.put(PrismError.INVALID_AUDIO_FORMAT, InvalidAudioFormat::new);
+        map.put(PrismError.INTERNAL_BACKEND_LIMIT_EXCEEDED, InternalBackendLimitExceeded::new);
+        map.put(PrismError.BACKEND_ENTERED_UNDEFINED_STATE, BackendEnteredUndefinedState::new);
+        map.put(PrismError.LIBRARY_LOAD_FAILED, LibraryLoadFailed::new);
+        map.put(PrismError.LIBRARY_INVALID, LibraryInvalid::new);
+        map.put(PrismError.INCOMPATIBLE_ABI, IncompatibleAbi::new);
+        ERROR_FACTORIES = Map.copyOf(map);
     }
 
-    /**
-     * Constructs a {@link PrismException} with the given error message and numeric PRISM error code.
-     *
-     * @param message error description
-     * @param code    numeric PRISM error code
-     */
-    public PrismException(String message, int code) {
+    /** Typed PRISM error associated with this exception. */
+    private final PrismError error;
+    /** Numeric PRISM C ABI error code associated with this exception. */
+    private final int code;
+
+    PrismException(String message, PrismError error) {
+        this(message, error, error.code());
+    }
+
+    PrismException(String message, PrismError error, int code) {
         super(message);
+        this.error = Objects.requireNonNull(error, "error must not be null");
         this.code = code;
     }
 
     /**
-     * Gets the numeric PRISM error code associated with this exception.
+     * Gets the typed {@link PrismError} associated with this exception.
+     * For unrecognized numeric codes returned by a newer native library, this returns {@link PrismError#UNKNOWN}.
+     *
+     * @return typed PRISM error
+     */
+    public PrismError getError() {
+        return error;
+    }
+
+    /**
+     * Gets the numeric PRISM C ABI error code associated with this exception.
      *
      * @return numeric PRISM error code
      */
@@ -70,30 +83,28 @@ public sealed class PrismException extends RuntimeException {
 
     /**
      * Throws the corresponding {@link PrismException} subclass if {@code result} is not {@code PRISM_OK}.
-     *
-     * @param result numeric PRISM error code returned by a native call
      */
-    public static void throwIfError(int result) {
-        if (result == prism_h.PRISM_OK()) {
+    static void throwIfError(int result) {
+        if (result == PrismError.OK.code()) {
             return;
         }
-        NativeUtils.ensureLoaded();
-        MemorySegment msgPtr = prism_h.prism_error_string(result);
+        MemorySegment msgPtr = PrismNative.prismErrorString(result);
         String message = NativeUtils.readCString(msgPtr);
         if (message.isEmpty()) {
             message = "Unknown PRISM error (code " + result + ")";
         }
 
-        Function<String, PrismException> factory = ERROR_FACTORIES.get(result);
-        if (factory != null) {
-            throw factory.apply(message);
+        PrismError mapped = PrismError.fromCode(result).orElse(null);
+        if (mapped != null) {
+            Function<String, PrismException> factory = ERROR_FACTORIES.get(mapped);
+            if (factory != null) {
+                throw factory.apply(message);
+            }
         }
-        throw new PrismException(message, result);
+        throw new Unknown(message, result);
     }
 
-    /**
-     * The backend was not initialized; {@code prism_backend_initialize} was not called or failed.
-     */
+    /** The backend was not initialized; {@code prism_backend_initialize} was not called or failed. */
     public static final class NotInitialized extends PrismException {
         /**
          * Constructs a {@link NotInitialized} exception.
@@ -101,13 +112,11 @@ public sealed class PrismException extends RuntimeException {
          * @param message error description
          */
         public NotInitialized(String message) {
-            super(message, prism_h.PRISM_ERROR_NOT_INITIALIZED());
+            super(message, PrismError.NOT_INITIALIZED);
         }
     }
 
-    /**
-     * An invalid parameter was passed to a function.
-     */
+    /** An invalid parameter was passed to a function. */
     public static final class InvalidParam extends PrismException {
         /**
          * Constructs an {@link InvalidParam} exception.
@@ -115,13 +124,11 @@ public sealed class PrismException extends RuntimeException {
          * @param message error description
          */
         public InvalidParam(String message) {
-            super(message, prism_h.PRISM_ERROR_INVALID_PARAM());
+            super(message, PrismError.INVALID_PARAM);
         }
     }
 
-    /**
-     * The operation is not supported by the selected backend.
-     */
+    /** The operation is not supported by the selected backend. */
     public static final class NotImplemented extends PrismException {
         /**
          * Constructs a {@link NotImplemented} exception.
@@ -129,13 +136,11 @@ public sealed class PrismException extends RuntimeException {
          * @param message error description
          */
         public NotImplemented(String message) {
-            super(message, prism_h.PRISM_ERROR_NOT_IMPLEMENTED());
+            super(message, PrismError.NOT_IMPLEMENTED);
         }
     }
 
-    /**
-     * No voices are available for this backend.
-     */
+    /** No voices are available for this backend. */
     public static final class NoVoices extends PrismException {
         /**
          * Constructs a {@link NoVoices} exception.
@@ -143,13 +148,11 @@ public sealed class PrismException extends RuntimeException {
          * @param message error description
          */
         public NoVoices(String message) {
-            super(message, prism_h.PRISM_ERROR_NO_VOICES());
+            super(message, PrismError.NO_VOICES);
         }
     }
 
-    /**
-     * The specified voice was not found.
-     */
+    /** The specified voice was not found. */
     public static final class VoiceNotFound extends PrismException {
         /**
          * Constructs a {@link VoiceNotFound} exception.
@@ -157,13 +160,11 @@ public sealed class PrismException extends RuntimeException {
          * @param message error description
          */
         public VoiceNotFound(String message) {
-            super(message, prism_h.PRISM_ERROR_VOICE_NOT_FOUND());
+            super(message, PrismError.VOICE_NOT_FOUND);
         }
     }
 
-    /**
-     * Speech synthesis failed.
-     */
+    /** Speech synthesis failed. */
     public static final class SpeakFailure extends PrismException {
         /**
          * Constructs a {@link SpeakFailure} exception.
@@ -171,13 +172,11 @@ public sealed class PrismException extends RuntimeException {
          * @param message error description
          */
         public SpeakFailure(String message) {
-            super(message, prism_h.PRISM_ERROR_SPEAK_FAILURE());
+            super(message, PrismError.SPEAK_FAILURE);
         }
     }
 
-    /**
-     * Memory allocation failed.
-     */
+    /** Memory allocation failed. */
     public static final class MemoryFailure extends PrismException {
         /**
          * Constructs a {@link MemoryFailure} exception.
@@ -185,13 +184,11 @@ public sealed class PrismException extends RuntimeException {
          * @param message error description
          */
         public MemoryFailure(String message) {
-            super(message, prism_h.PRISM_ERROR_MEMORY_FAILURE());
+            super(message, PrismError.MEMORY_FAILURE);
         }
     }
 
-    /**
-     * A parameter value exceeded its valid range.
-     */
+    /** A parameter value exceeded its valid range. */
     public static final class RangeOutOfBounds extends PrismException {
         /**
          * Constructs a {@link RangeOutOfBounds} exception.
@@ -199,13 +196,11 @@ public sealed class PrismException extends RuntimeException {
          * @param message error description
          */
         public RangeOutOfBounds(String message) {
-            super(message, prism_h.PRISM_ERROR_RANGE_OUT_OF_BOUNDS());
+            super(message, PrismError.RANGE_OUT_OF_BOUNDS);
         }
     }
 
-    /**
-     * An internal backend error occurred.
-     */
+    /** An internal backend error occurred. */
     public static final class Internal extends PrismException {
         /**
          * Constructs an {@link Internal} exception.
@@ -213,13 +208,11 @@ public sealed class PrismException extends RuntimeException {
          * @param message error description
          */
         public Internal(String message) {
-            super(message, prism_h.PRISM_ERROR_INTERNAL());
+            super(message, PrismError.INTERNAL);
         }
     }
 
-    /**
-     * Attempted to stop or pause when not speaking.
-     */
+    /** Attempted to stop or pause when not speaking. */
     public static final class NotSpeaking extends PrismException {
         /**
          * Constructs a {@link NotSpeaking} exception.
@@ -227,13 +220,11 @@ public sealed class PrismException extends RuntimeException {
          * @param message error description
          */
         public NotSpeaking(String message) {
-            super(message, prism_h.PRISM_ERROR_NOT_SPEAKING());
+            super(message, PrismError.NOT_SPEAKING);
         }
     }
 
-    /**
-     * Attempted to resume when not paused.
-     */
+    /** Attempted to resume when not paused. */
     public static final class NotPaused extends PrismException {
         /**
          * Constructs a {@link NotPaused} exception.
@@ -241,13 +232,11 @@ public sealed class PrismException extends RuntimeException {
          * @param message error description
          */
         public NotPaused(String message) {
-            super(message, prism_h.PRISM_ERROR_NOT_PAUSED());
+            super(message, PrismError.NOT_PAUSED);
         }
     }
 
-    /**
-     * Attempted to pause when already paused.
-     */
+    /** Attempted to pause when already paused. */
     public static final class AlreadyPaused extends PrismException {
         /**
          * Constructs an {@link AlreadyPaused} exception.
@@ -255,13 +244,11 @@ public sealed class PrismException extends RuntimeException {
          * @param message error description
          */
         public AlreadyPaused(String message) {
-            super(message, prism_h.PRISM_ERROR_ALREADY_PAUSED());
+            super(message, PrismError.ALREADY_PAUSED);
         }
     }
 
-    /**
-     * A string parameter contained invalid UTF-8.
-     */
+    /** A string parameter contained invalid UTF-8. */
     public static final class InvalidUtf8 extends PrismException {
         /**
          * Constructs an {@link InvalidUtf8} exception.
@@ -269,13 +256,11 @@ public sealed class PrismException extends RuntimeException {
          * @param message error description
          */
         public InvalidUtf8(String message) {
-            super(message, prism_h.PRISM_ERROR_INVALID_UTF8());
+            super(message, PrismError.INVALID_UTF8);
         }
     }
 
-    /**
-     * The operation is invalid in the current state.
-     */
+    /** The operation is invalid in the current state. */
     public static final class InvalidOperation extends PrismException {
         /**
          * Constructs an {@link InvalidOperation} exception.
@@ -283,13 +268,11 @@ public sealed class PrismException extends RuntimeException {
          * @param message error description
          */
         public InvalidOperation(String message) {
-            super(message, prism_h.PRISM_ERROR_INVALID_OPERATION());
+            super(message, PrismError.INVALID_OPERATION);
         }
     }
 
-    /**
-     * Attempted to initialize an already-initialized backend.
-     */
+    /** Attempted to initialize an already-initialized backend. */
     public static final class AlreadyInitialized extends PrismException {
         /**
          * Constructs an {@link AlreadyInitialized} exception.
@@ -297,13 +280,11 @@ public sealed class PrismException extends RuntimeException {
          * @param message error description
          */
         public AlreadyInitialized(String message) {
-            super(message, prism_h.PRISM_ERROR_ALREADY_INITIALIZED());
+            super(message, PrismError.ALREADY_INITIALIZED);
         }
     }
 
-    /**
-     * The backend is not available on this system.
-     */
+    /** The backend is not available on this system. */
     public static final class BackendNotAvailable extends PrismException {
         /**
          * Constructs a {@link BackendNotAvailable} exception.
@@ -311,27 +292,35 @@ public sealed class PrismException extends RuntimeException {
          * @param message error description
          */
         public BackendNotAvailable(String message) {
-            super(message, prism_h.PRISM_ERROR_BACKEND_NOT_AVAILABLE());
+            super(message, PrismError.BACKEND_NOT_AVAILABLE);
         }
     }
 
-    /**
-     * An unspecified error occurred.
-     */
+    /** An unspecified or unrecognized error occurred. */
     public static final class Unknown extends PrismException {
         /**
-         * Constructs an {@link Unknown} exception.
+         * Constructs an {@link Unknown} exception with error code {@link PrismError#UNKNOWN}.
          *
          * @param message error description
          */
         public Unknown(String message) {
-            super(message, prism_h.PRISM_ERROR_UNKNOWN());
+            super(message, PrismError.UNKNOWN);
+        }
+
+        /**
+         * Constructs an {@link Unknown} exception preserving an unrecognized raw error code.
+         *
+         * @param message error description
+         * @param code    raw numeric PRISM error code
+         */
+        public Unknown(String message, int code) {
+            super(message, PrismError.UNKNOWN, code);
         }
     }
 
     /**
-     * Either the backend speech engine or backend voice have an audio format that Prism does not know how to handle,
-     * or the parameters that the underlying speech engine provided to Prism were nonsensical.
+     * Either the backend speech engine or backend voice has an audio format that PRISM cannot handle,
+     * or the parameters reported by the underlying engine were nonsensical.
      */
     public static final class InvalidAudioFormat extends PrismException {
         /**
@@ -340,13 +329,13 @@ public sealed class PrismException extends RuntimeException {
          * @param message error description
          */
         public InvalidAudioFormat(String message) {
-            super(message, prism_h.PRISM_ERROR_INVALID_AUDIO_FORMAT());
+            super(message, PrismError.INVALID_AUDIO_FORMAT);
         }
     }
 
     /**
-     * The backend possesses an internal hard ceiling as to how many instances may be instantiated at any given time,
-     * and this limit would be exceeded were another to be initialized.
+     * The backend possesses an internal hard ceiling on how many instances may exist concurrently,
+     * and initializing another instance would exceed it.
      */
     public static final class InternalBackendLimitExceeded extends PrismException {
         /**
@@ -355,13 +344,13 @@ public sealed class PrismException extends RuntimeException {
          * @param message error description
          */
         public InternalBackendLimitExceeded(String message) {
-            super(message, prism_h.PRISM_ERROR_INTERNAL_BACKEND_LIMIT_EXCEEDED());
+            super(message, PrismError.INTERNAL_BACKEND_LIMIT_EXCEEDED);
         }
     }
 
     /**
-     * An error occurred when the backend was executing a function which has caused the backend to enter an undefined state.
-     * The caller should re-initialize the backend from scratch.
+     * An error caused the backend to enter an undefined state. The caller should discard and
+     * re-create the backend instance.
      */
     public static final class BackendEnteredUndefinedState extends PrismException {
         /**
@@ -370,13 +359,11 @@ public sealed class PrismException extends RuntimeException {
          * @param message error description
          */
         public BackendEnteredUndefinedState(String message) {
-            super(message, prism_h.PRISM_ERROR_BACKEND_ENTERED_UNDEFINED_STATE());
+            super(message, PrismError.BACKEND_ENTERED_UNDEFINED_STATE);
         }
     }
 
-    /**
-     * Failed to load a native plugin library.
-     */
+    /** Failed to load a native plugin library. */
     public static final class LibraryLoadFailed extends PrismException {
         /**
          * Constructs a {@link LibraryLoadFailed} exception.
@@ -384,13 +371,11 @@ public sealed class PrismException extends RuntimeException {
          * @param message error description
          */
         public LibraryLoadFailed(String message) {
-            super(message, prism_h.PRISM_ERROR_LIBRARY_LOAD_FAILED());
+            super(message, PrismError.LIBRARY_LOAD_FAILED);
         }
     }
 
-    /**
-     * A native plugin library is invalid or missing required symbols.
-     */
+    /** A native plugin library is invalid or missing the required {@code prism_plugin_query} symbol. */
     public static final class LibraryInvalid extends PrismException {
         /**
          * Constructs a {@link LibraryInvalid} exception.
@@ -398,13 +383,11 @@ public sealed class PrismException extends RuntimeException {
          * @param message error description
          */
         public LibraryInvalid(String message) {
-            super(message, prism_h.PRISM_ERROR_LIBRARY_INVALID());
+            super(message, PrismError.LIBRARY_INVALID);
         }
     }
 
-    /**
-     * A native plugin has an incompatible ABI version.
-     */
+    /** A native plugin has an incompatible ABI version or declined the host. */
     public static final class IncompatibleAbi extends PrismException {
         /**
          * Constructs an {@link IncompatibleAbi} exception.
@@ -412,7 +395,7 @@ public sealed class PrismException extends RuntimeException {
          * @param message error description
          */
         public IncompatibleAbi(String message) {
-            super(message, prism_h.PRISM_ERROR_INCOMPATIBLE_ABI());
+            super(message, PrismError.INCOMPATIBLE_ABI);
         }
     }
 }

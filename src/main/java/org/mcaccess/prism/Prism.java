@@ -1,86 +1,50 @@
 package org.mcaccess.prism;
 
-import org.mcaccess.prism.natives.PrismLogCallback;
-import org.mcaccess.prism.natives.PrismLogHandler;
-import org.mcaccess.prism.natives.prism_h;
+import org.mcaccess.prism.natives.PrismNative;
 
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
+import java.nio.file.Path;
 import java.util.Objects;
-import java.util.function.Consumer;
 
 /**
- * Main entry point and utility methods for the PRISM speech and screen reader library.
+ * Library-level utilities, native loading, version queries, and process-wide logging controls
+ * for PRISM.
+ * <p>
+ * To create contexts and custom registries, use {@link Context}, {@link Context#builder()},
+ * and {@link RegistryBuilder}.
  */
 public final class Prism {
     private static final Object LOG_LOCK = new Object();
     private static volatile LogCallback logCallback;
-    private static volatile boolean logShutDown = false;
+    private static boolean javaHandlerInstalled = false;
+    private static boolean shutdownHookRegistered = false;
     private static MemorySegment logStub;
+    private static MemorySegment savedNativeLogFn = MemorySegment.NULL;
+    private static MemorySegment savedNativeLogUserdata = MemorySegment.NULL;
 
     private Prism() {
     }
 
     /**
-     * Ensures that the native PRISM library has been unpacked and loaded into the JVM.
+     * Ensures that the native PRISM library has been located and loaded into the JVM.
      */
     public static void load() {
         NativeUtils.ensureLoaded();
     }
 
     /**
-     * Creates and initializes a new default {@link Context}.
+     * Loads the native PRISM library from an explicit file or directory path.
+     * If the library has already been loaded, this method is a no-op.
      *
-     * @return newly initialized PRISM context
+     * @param libraryPath path to the native PRISM library file or directory containing it
      */
-    public static Context createContext() {
-        return new Context();
+    public static void load(Path libraryPath) {
+        NativeUtils.loadFrom(libraryPath);
     }
 
     /**
-     * Creates and initializes a new {@link Context} bound to the given frozen {@link Registry}.
-     *
-     * @param registry frozen registry to bind to this context
-     * @return newly initialized PRISM context
-     */
-    public static Context createContext(Registry registry) {
-        return new Context(registry);
-    }
-
-    /**
-     * Creates and initializes a new {@link Context} configured using the given builder action.
-     *
-     * @param configurer consumer configuring the context builder
-     * @return newly initialized PRISM context
-     */
-    public static Context createContext(Consumer<Context.Builder> configurer) {
-        return new Context(configurer);
-    }
-
-    /**
-     * Creates a new {@link RegistryBuilder} for registering custom Java backends or native plugin libraries.
-     *
-     * @return new registry builder
-     */
-    public static RegistryBuilder createRegistryBuilder() {
-        return new RegistryBuilder();
-    }
-
-    /**
-     * Gets the human-readable description for a PRISM error code.
-     *
-     * @param errorCode the numeric error code
-     * @return human-readable error description
-     */
-    public static String getErrorString(int errorCode) {
-        NativeUtils.ensureLoaded();
-        MemorySegment ptr = prism_h.prism_error_string(errorCode);
-        String msg = NativeUtils.readCString(ptr);
-        return msg.isEmpty() ? "Unknown error (" + errorCode + ")" : msg;
-    }
-
-    /**
-     * Checks whether PRISM native libraries can be successfully loaded on this system.
+     * Checks whether the PRISM native library can be loaded on this system.
      *
      * @return {@code true} if PRISM is available, {@code false} otherwise
      */
@@ -88,96 +52,68 @@ public final class Prism {
         try {
             NativeUtils.ensureLoaded();
             return true;
-        } catch (Throwable t) {
+        } catch (UnsatisfiedLinkError | RuntimeException e) {
             return false;
         }
     }
 
     /**
-     * Gets the runtime version integer of the loaded native PRISM library.
+     * Gets the human-readable description for a typed {@link PrismError}.
+     *
+     * @param error the PRISM error value
+     * @return human-readable error description
+     */
+    public static String getErrorString(PrismError error) {
+        Objects.requireNonNull(error, "error must not be null");
+        return error.getMessage();
+    }
+
+    /**
+     * Gets the human-readable description for a numeric PRISM error code.
+     *
+     * @param errorCode the numeric PRISM C ABI error code
+     * @return human-readable error description
+     */
+    public static String getErrorString(int errorCode) {
+        NativeUtils.ensureLoaded();
+        MemorySegment ptr = PrismNative.prismErrorString(errorCode);
+        String msg = NativeUtils.readCString(ptr);
+        return msg.isEmpty() ? "Unknown error (" + errorCode + ")" : msg;
+    }
+
+    /**
+     * Gets the packed runtime version integer {@code (major << 16) | (minor << 8) | patch}
+     * of the loaded native PRISM library.
      *
      * @return runtime version packed integer
      */
     public static int getVersion() {
         NativeUtils.ensureLoaded();
-        return prism_h.prism_version();
+        return PrismNative.prismVersion();
     }
 
     /**
-     * Gets the runtime version string of the loaded native PRISM library (e.g. "0.18.4").
+     * Gets the full Semantic Versioning 2.0.0 runtime version string of the loaded native
+     * PRISM library (e.g. {@code "0.18.4"}).
      *
      * @return human-readable version string
      */
     public static String getVersionString() {
         NativeUtils.ensureLoaded();
-        MemorySegment ptr = prism_h.prism_version_string();
+        MemorySegment ptr = PrismNative.prismVersionString();
         return NativeUtils.readCString(ptr);
     }
 
     /**
-     * Gets the compile-time major version of the PRISM C API headers.
+     * Gets the structured runtime {@link PrismVersion} of the loaded native PRISM library.
      *
-     * @return compile-time major version
+     * @return runtime version record
      */
-    public static int getCompileVersionMajor() {
-        return prism_h.PRISM_VERSION_MAJOR();
-    }
-
-    /**
-     * Gets the compile-time minor version of the PRISM C API headers.
-     *
-     * @return compile-time minor version
-     */
-    public static int getCompileVersionMinor() {
-        return prism_h.PRISM_VERSION_MINOR();
-    }
-
-    /**
-     * Gets the compile-time patch version of the PRISM C API headers.
-     *
-     * @return compile-time patch version
-     */
-    public static int getCompileVersionPatch() {
-        return prism_h.PRISM_VERSION_PATCH();
-    }
-
-    /**
-     * Gets the compile-time SemVer prerelease identifier of the PRISM C API headers,
-     * or an empty string if this is not a prerelease build.
-     *
-     * @return compile-time prerelease identifier
-     */
-    public static String getCompileVersionPrerelease() {
-        return NativeUtils.readCString(prism_h.PRISM_VERSION_PRERELEASE());
-    }
-
-    /**
-     * Gets the compile-time SemVer build metadata of the PRISM C API headers,
-     * or an empty string if no build metadata is present.
-     *
-     * @return compile-time build metadata
-     */
-    public static String getCompileVersionBuild() {
-        return NativeUtils.readCString(prism_h.PRISM_VERSION_BUILD());
-    }
-
-    /**
-     * Gets the compile-time version string of the PRISM C API headers.
-     *
-     * @return compile-time version string
-     */
-    public static String getCompileVersionString() {
-        return NativeUtils.readCString(prism_h.PRISM_VERSION_STRING());
-    }
-
-    /**
-     * Checks whether automatic power management for availability polling is supported on this platform.
-     *
-     * @return {@code true} if supported, {@code false} otherwise
-     */
-    public static boolean isAvailabilityAutoPowerSupported() {
+    public static PrismVersion getPrismVersion() {
         NativeUtils.ensureLoaded();
-        return prism_h.prism_availability_auto_power_supported();
+        int encoded = PrismNative.prismVersion();
+        String str = NativeUtils.readCString(PrismNative.prismVersionString());
+        return PrismVersion.fromNative(encoded, str);
     }
 
     /**
@@ -189,59 +125,85 @@ public final class Prism {
     public static LogLevel setLogLevel(LogLevel level) {
         Objects.requireNonNull(level, "level must not be null");
         NativeUtils.ensureLoaded();
-        int prev = prism_h.prism_set_log_level(level.getLevel());
+        int prev = PrismNative.prismSetLogLevel(level.getLevel());
         return LogLevel.fromLevel(prev);
     }
 
     /**
-     * Sets a custom callback to receive asynchronous PRISM log messages, or {@code null} to clear it.
+     * Installs a custom callback to receive asynchronous PRISM log messages, or passes
+     * {@code null} to uninstall the Java callback and restore the previously installed native
+     * log handler (such as the {@code PRISM_LOG} stderr handler).
+     * <p>
+     * Messages are delivered on PRISM's internal logging thread. Callbacks should return
+     * quickly and must not call {@link #log(LogLevel, String, String)} or {@link #flushLog()}.
      *
-     * @param callback log callback, or {@code null} to disable custom log handling
+     * @param callback log callback, or {@code null} to restore the previous native handler
      * @return the previously registered Java {@link LogCallback}, or {@code null} if none was set
      */
     public static LogCallback setLogCallback(LogCallback callback) {
         NativeUtils.ensureLoaded();
         synchronized (LOG_LOCK) {
-            if (logShutDown) {
-                throw new IllegalStateException("PRISM logging subsystem has already been shut down");
-            }
-            LogCallback previous = logCallback;
-            logCallback = callback;
-            try (Arena arena = Arena.ofConfined()) {
-                MemorySegment handler = PrismLogHandler.allocate(arena);
-                if (callback != null) {
-                    if (logStub == null) {
-                        PrismLogCallback.Function fn = (userdata, level, sourcePtr, messagePtr) -> {
-                            LogCallback cb = logCallback;
-                            if (cb != null) {
-                                try {
-                                    cb.onLog(
-                                            LogLevel.fromLevel(level),
-                                            NativeUtils.readCString(sourcePtr),
-                                            NativeUtils.readCString(messagePtr)
-                                    );
-                                } catch (Throwable ignored) {
-                                    // Never allow exceptions to escape an FFM upcall stub into the native logger thread
-                                }
-                            }
-                        };
-                        logStub = PrismLogCallback.allocate(fn, Arena.global());
-                        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-                            try {
-                                flushLog();
-                                shutdownLog();
-                            } catch (Throwable ignored) {
-                            }
-                        }, "prism-log-shutdown"));
+            LogCallback previousJava = logCallback;
+            if (callback != null) {
+                ensureLogStubLocked();
+                logCallback = callback;
+                if (!javaHandlerInstalled) {
+                    try (Arena arena = Arena.ofConfined()) {
+                        MemorySegment next = arena.allocate(PrismNative.PRISM_LOG_HANDLER_LAYOUT);
+                        next.set(PrismNative.C_POINTER, PrismNative.LOG_HANDLER_FN_OFFSET, logStub);
+                        next.set(PrismNative.C_POINTER, PrismNative.LOG_HANDLER_USERDATA_OFFSET, MemorySegment.NULL);
+                        MemorySegment prevNative = PrismNative.prismSetLogHandler(arena, next);
+                        savedNativeLogFn = prevNative.get(PrismNative.C_POINTER, PrismNative.LOG_HANDLER_FN_OFFSET);
+                        savedNativeLogUserdata = prevNative.get(PrismNative.C_POINTER, PrismNative.LOG_HANDLER_USERDATA_OFFSET);
                     }
-                    PrismLogHandler.fn(handler, logStub);
-                } else {
-                    PrismLogHandler.fn(handler, MemorySegment.NULL);
+                    javaHandlerInstalled = true;
                 }
-                PrismLogHandler.userdata(handler, MemorySegment.NULL);
-                prism_h.prism_set_log_handler(arena, handler);
+            } else {
+                uninstallJavaHandlerLocked();
             }
-            return previous;
+            return previousJava;
+        }
+    }
+
+    /**
+     * Forwards PRISM log messages to Java's standard {@link System.Logger} using the default
+     * logger prefix {@code "org.mcaccess.prism"}.
+     * <p>
+     * Messages from source {@code s} are logged to {@code "org.mcaccess.prism." + s}.
+     * Remember to also lower the threshold via {@link #setLogLevel(LogLevel)} to receive messages.
+     *
+     * @return the previously registered Java {@link LogCallback}, or {@code null} if none was set
+     */
+    public static LogCallback installSystemLogger() {
+        return installSystemLogger("org.mcaccess.prism");
+    }
+
+    /**
+     * Forwards PRISM log messages to Java's standard {@link System.Logger} using the given
+     * logger name prefix.
+     *
+     * @param loggerPrefix non-empty prefix for receiving logger names
+     * @return the previously registered Java {@link LogCallback}, or {@code null} if none was set
+     */
+    public static LogCallback installSystemLogger(String loggerPrefix) {
+        Objects.requireNonNull(loggerPrefix, "loggerPrefix must not be null");
+        if (loggerPrefix.isBlank()) {
+            throw new IllegalArgumentException("loggerPrefix must not be blank");
+        }
+        return setLogCallback((level, source, message) -> {
+            String loggerName = (source == null || source.isEmpty()) ? loggerPrefix : loggerPrefix + "." + source;
+            System.getLogger(loggerName).log(toSystemLogLevel(level), message);
+        });
+    }
+
+    /**
+     * Uninstalls any Java log callback (including {@link #installSystemLogger()}) after flushing
+     * queued messages, and restores the previously installed native PRISM log handler.
+     */
+    public static void uninstallLogging() {
+        NativeUtils.ensureLoaded();
+        synchronized (LOG_LOCK) {
+            uninstallJavaHandlerLocked();
         }
     }
 
@@ -249,8 +211,8 @@ public final class Prism {
      * Submits a log message through PRISM's asynchronous logging subsystem.
      *
      * @param level   log severity level (must not be {@link LogLevel#NONE})
-     * @param source  component or subsystem name
-     * @param message log message text
+     * @param source  component or subsystem name (must be non-empty without NUL characters)
+     * @param message log message text (must be non-empty without NUL characters)
      */
     public static void log(LogLevel level, String source, String message) {
         Objects.requireNonNull(level, "level must not be null");
@@ -259,41 +221,85 @@ public final class Prism {
         }
         NativeUtils.validateNonEmptyCString(source, "Log source");
         NativeUtils.validateNonEmptyCString(message, "Log message");
-        if (logShutDown) {
-            throw new IllegalStateException("PRISM logging subsystem has already been shut down");
-        }
         NativeUtils.ensureLoaded();
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment sourceSeg = arena.allocateFrom(source);
             MemorySegment messageSeg = arena.allocateFrom(message);
-            prism_h.prism_log(level.getLevel(), sourceSeg, messageSeg);
+            PrismNative.prismLog(level.getLevel(), sourceSeg, messageSeg);
         }
     }
 
     /**
-     * Flushes all queued PRISM log messages and blocks until they have been delivered to the log handler.
+     * Flushes all queued PRISM log messages and blocks until they have been delivered to the
+     * active log handler. Must not be called from within a {@link LogCallback}.
      */
     public static void flushLog() {
-        if (logShutDown) {
-            return;
-        }
         NativeUtils.ensureLoaded();
-        prism_h.prism_log_flush();
+        PrismNative.prismLogFlush();
     }
 
-    /**
-     * Shuts down PRISM's background logging thread after draining remaining queued messages.
-     * Subsequent calls are no-ops.
-     */
-    public static void shutdownLog() {
-        NativeUtils.ensureLoaded();
-        synchronized (LOG_LOCK) {
-            if (logShutDown) {
-                return;
-            }
-            logShutDown = true;
-            logCallback = null;
-            prism_h.prism_log_shutdown();
+    private static void ensureLogStubLocked() {
+        if (logStub == null) {
+            logStub = PrismNative.allocateLogCallback((userdata, level, sourcePtr, messagePtr) -> {
+                LogCallback cb = logCallback;
+                if (cb != null) {
+                    try {
+                        cb.onLog(
+                                LogLevel.fromLevel(level),
+                                NativeUtils.readCString(sourcePtr),
+                                NativeUtils.readCString(messagePtr)
+                        );
+                    } catch (Throwable t) {
+                        // Never allow exceptions to escape an FFM upcall stub or call back into prism_log.
+                        System.err.println("[prism-java] Uncaught exception in LogCallback: " + t);
+                        t.printStackTrace(System.err);
+                    }
+                }
+            }, Arena.global());
         }
+        if (!shutdownHookRegistered) {
+            shutdownHookRegistered = true;
+            Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+                try {
+                    synchronized (LOG_LOCK) {
+                        if (javaHandlerInstalled) {
+                            uninstallJavaHandlerLocked();
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }, "prism-log-cleanup"));
+        }
+    }
+
+    private static void uninstallJavaHandlerLocked() {
+        if (!javaHandlerInstalled) {
+            logCallback = null;
+            return;
+        }
+        // Flush pending deliveries before swapping back to the previous native handler so
+        // messages queued under the Java handler are delivered cleanly before teardown.
+        PrismNative.prismLogFlush();
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment restored = arena.allocate(PrismNative.PRISM_LOG_HANDLER_LAYOUT);
+            restored.set(PrismNative.C_POINTER, PrismNative.LOG_HANDLER_FN_OFFSET, savedNativeLogFn);
+            restored.set(PrismNative.C_POINTER, PrismNative.LOG_HANDLER_USERDATA_OFFSET, savedNativeLogUserdata);
+            PrismNative.prismSetLogHandler(arena, restored);
+        }
+        savedNativeLogFn = MemorySegment.NULL;
+        savedNativeLogUserdata = MemorySegment.NULL;
+        javaHandlerInstalled = false;
+        logCallback = null;
+    }
+
+    private static System.Logger.Level toSystemLogLevel(LogLevel level) {
+        return switch (level) {
+            case TRACE -> System.Logger.Level.TRACE;
+            case DEBUG -> System.Logger.Level.DEBUG;
+            case INFO -> System.Logger.Level.INFO;
+            case WARN -> System.Logger.Level.WARNING;
+            case ERROR -> System.Logger.Level.ERROR;
+            case NONE -> System.Logger.Level.OFF;
+        };
     }
 }

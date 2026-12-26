@@ -2,9 +2,13 @@ package org.mcaccess.prism;
 
 import org.junit.jupiter.api.Test;
 
+import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -18,21 +22,22 @@ class PrismTest {
 
     @Test
     void testGetErrorString() {
-        String okMsg = Prism.getErrorString(0);
-        assertThat(okMsg).isNotNull();
-
-        String notInitMsg = Prism.getErrorString(1);
-        assertThat(notInitMsg).isNotBlank();
+        assertThat(Prism.getErrorString(PrismError.OK)).isNotBlank();
+        assertThat(Prism.getErrorString(PrismError.NOT_INITIALIZED)).isNotBlank();
+        assertThat(Prism.getErrorString(0)).isEqualTo(PrismError.OK.getMessage());
+        assertThat(Prism.getErrorString(1)).isEqualTo(PrismError.NOT_INITIALIZED.getMessage());
     }
 
     @Test
-    void testContextLifecycle() {
-        try (Context ctx = Prism.createContext()) {
+    void testContextLifecycleAndQueries() {
+        try (Context ctx = new Context()) {
             assertThat(ctx.isClosed()).isFalse();
 
             int backendsCount = ctx.getBackendsCount();
             List<BackendId> backends = ctx.getBackends();
+            List<BackendInfo> infos = ctx.getBackendInfos();
             assertThat(backends).hasSize(backendsCount);
+            assertThat(infos).hasSize(backendsCount);
 
             for (int i = 0; i < backendsCount; i++) {
                 BackendId id = ctx.getIdOf(i);
@@ -40,14 +45,21 @@ class PrismTest {
                 assertThat(id.isValid()).isTrue();
                 String name = ctx.getNameOf(id);
                 assertThat(name).isNotBlank();
+                assertThat(ctx.findNameOf(id)).contains(name);
                 assertThat(ctx.findIdOf(name)).contains(id);
                 assertThat(ctx.getIdOf(name)).isEqualTo(id);
-                ctx.getPriorityOf(id);
+                int priority = ctx.getPriorityOf(id);
+                assertThat(priority).isGreaterThanOrEqualTo(0);
+                assertThat(ctx.findPriorityOf(id)).hasValue(priority);
                 assertThat(ctx.exists(id)).isTrue();
+                assertThat(infos.get(i)).isEqualTo(new BackendInfo(id, name, priority));
             }
 
             BackendId nonexistent = BackendId.of(0x1122334455667788L);
             assertThat(ctx.exists(nonexistent)).isFalse();
+            assertThat(ctx.isBackendAvailable(nonexistent)).isFalse();
+            assertThat(ctx.findNameOf(nonexistent)).isEmpty();
+            assertThat(ctx.findPriorityOf(nonexistent)).isEmpty();
             assertThatThrownBy(() -> ctx.getNameOf(nonexistent))
                     .isInstanceOf(IllegalArgumentException.class);
             assertThatThrownBy(() -> ctx.getPriorityOf(nonexistent))
@@ -60,20 +72,26 @@ class PrismTest {
     }
 
     @Test
-    void testClosingContextClosesOpenChildBackends() {
-        Backend child;
-        try (Context ctx = Prism.createContext()) {
-            child = ctx.create(BackendId.NO_SPEECH);
-            assertThat(child.isClosed()).isFalse();
+    void testBackendsOutliveClosingContext() {
+        Backend backend;
+        try (Context ctx = new Context()) {
+            assertThat(ctx.isBackendAvailable(BackendId.NO_SPEECH)).isTrue();
+            backend = ctx.create(BackendId.NO_SPEECH);
+            assertThat(backend.isClosed()).isFalse();
         }
-        assertThat(child.isClosed()).isTrue();
-        assertThatThrownBy(() -> child.speak("after close"))
-                .isInstanceOf(IllegalStateException.class);
+        // Prism guarantees backends are owned independently of the Context that created them.
+        try (backend) {
+            assertThat(backend.isClosed()).isFalse();
+            assertThat(backend.getName()).isEqualTo("No Speech");
+            backend.speak("Still usable after Context.close()");
+            backend.stop();
+        }
+        assertThat(backend.isClosed()).isTrue();
     }
 
     @Test
     void testBackendAcquireAndCreate() {
-        try (Context ctx = Prism.createContext()) {
+        try (Context ctx = new Context()) {
             boolean testedAtLeastOne = false;
             for (BackendId id : ctx.getBackends()) {
                 try (Backend backend = ctx.create(id)) {
@@ -89,13 +107,13 @@ class PrismTest {
                     if (features.supportsCountVoices()) {
                         int voicesCount = backend.getVoicesCount();
                         assertThat(voicesCount).isGreaterThanOrEqualTo(0);
-                        if (voicesCount > 0 && features.supportsGetVoiceName()) {
-                            String voiceName = backend.getVoiceName(0);
-                            assertThat(voiceName).isNotNull();
-                        }
-                        if (voicesCount > 0 && features.supportsGetVoiceLanguage()) {
-                            String voiceLang = backend.getVoiceLanguage(0);
-                            assertThat(voiceLang).isNotNull();
+                        if (voicesCount > 0 && features.supportsGetVoiceName() && features.supportsGetVoiceLanguage()) {
+                            List<Voice> voices = backend.getVoices();
+                            assertThat(voices).hasSize(voicesCount);
+                            assertThat(backend.findVoice(voices.getFirst().name())).contains(voices.getFirst());
+                            if (!voices.getFirst().language().isEmpty()) {
+                                assertThat(backend.findVoiceByLanguage(voices.getFirst().language())).isPresent();
+                            }
                         }
                     }
                     testedAtLeastOne = true;
@@ -105,7 +123,6 @@ class PrismTest {
                 }
             }
 
-            // Also test createBest / acquireBest if an available backend exists
             if (testedAtLeastOne) {
                 try (Backend best = ctx.createBest()) {
                     assertThat(best.getName()).isNotBlank();
@@ -116,7 +133,7 @@ class PrismTest {
 
     @Test
     void testSpeakToMemoryIfSupported() {
-        try (Context ctx = Prism.createContext()) {
+        try (Context ctx = new Context()) {
             for (BackendId id : ctx.getBackends()) {
                 try (Backend backend = ctx.create(id)) {
                     BackendFeatures features = backend.getFeatures();
@@ -133,6 +150,12 @@ class PrismTest {
 
                         assertThat(received.get()).isTrue();
                         assertThat(totalSamples.get()).isGreaterThan(0);
+
+                        AudioData buffered = backend.speakToMemory("Buffered synthesis test");
+                        assertThat(buffered.samples().length).isGreaterThan(0);
+                        assertThat(buffered.channels()).isGreaterThan(0);
+                        assertThat(buffered.sampleRate()).isGreaterThan(0);
+                        assertThat(buffered.frameCount()).isEqualTo(buffered.samples().length / buffered.channels());
                         break;
                     }
                 } catch (PrismException.BackendNotAvailable ignored) {
@@ -143,14 +166,29 @@ class PrismTest {
     }
 
     @Test
-    void testInvalidTextInput() {
-        try (Context ctx = Prism.createContext();
-             Backend backend = ctx.create(BackendId.NO_SPEECH)) {
+    void testInvalidTextInputAndClosedStatePrecedence() {
+        Backend backend;
+        try (Context ctx = new Context()) {
+            backend = ctx.create(BackendId.NO_SPEECH);
+        }
+        try (backend) {
             assertThatThrownBy(() -> backend.speak(""))
                     .isInstanceOf(PrismException.InvalidParam.class);
             assertThatThrownBy(() -> backend.speak("Hello\0World"))
                     .isInstanceOf(PrismException.InvalidParam.class);
+            // No Speech implements voices (1 voice at index 0), so negative index yields RangeOutOfBounds.
+            assertThatThrownBy(() -> backend.setVoice(-1))
+                    .isInstanceOf(PrismException.RangeOutOfBounds.class);
+            assertThatThrownBy(() -> backend.getVoiceName(-1))
+                    .isInstanceOf(PrismException.RangeOutOfBounds.class);
         }
+        // Closed backend must always fail with IllegalStateException before parameter validation.
+        assertThatThrownBy(() -> backend.speak(""))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> backend.setVolume(-1.0f))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> backend.setVoice(-1))
+                .isInstanceOf(IllegalStateException.class);
     }
 
     @Test
@@ -158,17 +196,18 @@ class PrismTest {
         assertThat(Prism.getVersion()).isGreaterThan(0);
         assertThat(Prism.getVersionString()).isEqualTo("0.18.4");
 
-        assertThat(Prism.getCompileVersionMajor()).isEqualTo(0);
-        assertThat(Prism.getCompileVersionMinor()).isEqualTo(18);
-        assertThat(Prism.getCompileVersionPatch()).isEqualTo(4);
-        assertThat(Prism.getCompileVersionPrerelease()).isEmpty();
-        assertThat(Prism.getCompileVersionBuild()).isEmpty();
-        assertThat(Prism.getCompileVersionString()).isEqualTo("0.18.4");
+        PrismVersion version = Prism.getPrismVersion();
+        assertThat(version.major()).isEqualTo(0);
+        assertThat(version.minor()).isEqualTo(18);
+        assertThat(version.patch()).isEqualTo(4);
+        assertThat(version.versionString()).isEqualTo("0.18.4");
+        assertThat(version.encoded()).isEqualTo(Prism.getVersion());
+        assertThat(version.toString()).isEqualTo("0.18.4");
     }
 
     @Test
     void testNoSpeechBackendAndFeatureFlags() {
-        try (Context ctx = Prism.createContext()) {
+        try (Context ctx = new Context()) {
             assertThat(ctx.exists(BackendId.NO_SPEECH)).isTrue();
             try (Backend noSpeech = ctx.create(BackendId.NO_SPEECH)) {
                 assertThat(noSpeech.getName()).isEqualTo("No Speech");
@@ -184,38 +223,61 @@ class PrismTest {
 
     @Test
     void testAvailabilityAutoPower() {
-        boolean supported = Prism.isAvailabilityAutoPowerSupported();
+        boolean supported = Context.isAutoPowerSupported();
         assertThat(supported).isIn(true, false);
     }
 
     @Test
-    void testContextBuilderAndAvailability() {
-        assertThatThrownBy(() -> Prism.createContext(builder -> builder.withPollIntervalMs(250)))
-                .isInstanceOf(IllegalStateException.class);
-        assertThatThrownBy(() -> Prism.createContext(builder -> builder.withBaselineCallback(() -> {})))
-                .isInstanceOf(IllegalStateException.class);
+    void testContextBuilderAvailabilityAndCloseFromCallbackDoesNotDeadlock() throws InterruptedException {
+        // Polling options without a listener are silently ignored (matching C and Python).
+        try (Context ignoredOpts = Context.builder()
+                .withPollInterval(Duration.ofMillis(250))
+                .withDebounceSamples(2)
+                .withBackoffMax(Duration.ofSeconds(1))
+                .withAutoPowerManage(false)
+                .withBaselineCallback(() -> {})
+                .build()) {
+            assertThat(ignoredOpts.isClosed()).isFalse();
+        }
 
-        AtomicBoolean baselineCalled = new AtomicBoolean(false);
+        // Baseline callback runs on the Java dispatcher thread (off the C++ poll thread)
+        // and may safely invoke ctx.close() without deadlocking.
+        CountDownLatch baselineDone = new CountDownLatch(1);
+        AtomicReference<String> callbackThreadName = new AtomicReference<>();
+        AtomicReference<Context> ctxRef = new AtomicReference<>();
         AtomicInteger availabilityEvents = new AtomicInteger(0);
 
-        try (Context ctx = Prism.createContext(builder -> builder
-                .withPollIntervalMs(250)
+        Context ctx = Context.builder()
+                .withPollInterval(Duration.ofMillis(100))
                 .withDebounceSamples(2)
-                .withBackoffMaxMs(1000)
+                .withBackoffMax(Duration.ofMillis(500))
                 .withAutoPowerManage(false)
                 .withAvailabilityListener((backend, name, available) -> availabilityEvents.incrementAndGet())
-                .withBaselineCallback(() -> baselineCalled.set(true)))) {
+                .withBaselineCallback(() -> {
+                    callbackThreadName.set(Thread.currentThread().getName());
+                    Context c = ctxRef.get();
+                    if (c != null) {
+                        c.close();
+                    }
+                    baselineDone.countDown();
+                })
+                .build();
+        ctxRef.set(ctx);
 
-            assertThat(ctx.isClosed()).isFalse();
-
+        try {
             ctx.pauseAvailabilityPolling();
             ctx.resumeAvailabilityPolling();
+            assertThat(baselineDone.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(callbackThreadName.get()).isEqualTo("prism-availability-dispatch");
+            assertThat(ctx.isClosed()).isTrue();
+        } finally {
+            ctx.close();
         }
     }
 
     @Test
     void testAcquireGetAndReferenceCountRelease() {
-        try (Context ctx = Prism.createContext()) {
+        try (Context ctx = new Context()) {
             assertThatThrownBy(() -> ctx.getIdOf(-1))
                     .isInstanceOf(IndexOutOfBoundsException.class);
             assertThat(ctx.findIdOf("nonexistent\0backend")).isEmpty();
@@ -238,7 +300,7 @@ class PrismTest {
 
     @Test
     void testParameterValidationAndCallbackExceptionSafety() {
-        try (Context ctx = Prism.createContext();
+        try (Context ctx = new Context();
              Backend backend = ctx.create(BackendId.NO_SPEECH)) {
             assertThatThrownBy(() -> backend.setVolume(-0.1f))
                     .isInstanceOf(PrismException.RangeOutOfBounds.class);
@@ -261,13 +323,6 @@ class PrismTest {
             assertThatThrownBy(() -> backend.setPitch(Float.NaN))
                     .isInstanceOf(PrismException.RangeOutOfBounds.class);
 
-            assertThatThrownBy(() -> backend.getVoiceName(-1))
-                    .isInstanceOf(PrismException.RangeOutOfBounds.class);
-            assertThatThrownBy(() -> backend.getVoiceLanguage(-1))
-                    .isInstanceOf(PrismException.RangeOutOfBounds.class);
-            assertThatThrownBy(() -> backend.setVoice(-1))
-                    .isInstanceOf(PrismException.RangeOutOfBounds.class);
-
             assertThatThrownBy(() -> backend.speakToMemory("Test exception", (samples, ch, sr) -> {
                 throw new IllegalStateException("Expected callback failure");
             }))
@@ -277,7 +332,7 @@ class PrismTest {
     }
 
     @Test
-    void testLogging() {
+    void testLoggingAndSystemLogger() {
         AtomicBoolean logReceived = new AtomicBoolean(false);
         LogLevel previousLevel = Prism.setLogLevel(LogLevel.DEBUG);
         LogCallback cb = (level, source, message) -> {
@@ -295,8 +350,12 @@ class PrismTest {
             Prism.log(LogLevel.INFO, "java-test", "hello prism log");
             Prism.flushLog();
             assertThat(logReceived.get()).isTrue();
+
+            assertThat(Prism.installSystemLogger()).isSameAs(cb);
+            Prism.log(LogLevel.INFO, "java-test", "forwarded to System.Logger");
+            Prism.flushLog();
         } finally {
-            assertThat(Prism.setLogCallback(null)).isSameAs(cb);
+            Prism.uninstallLogging();
             Prism.setLogLevel(previousLevel);
         }
     }
