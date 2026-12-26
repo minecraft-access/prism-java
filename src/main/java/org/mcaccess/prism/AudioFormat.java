@@ -12,4 +12,18 @@ package org.mcaccess.prism;
  * @param bitDepth   native audio bit depth (e.g. 16)
  */
 public record AudioFormat(int channels, int sampleRate, int bitDepth) {
+    /**
+     * Validates non-negative audio format parameters.
+     */
+    public AudioFormat {
+        if (channels < 0) {
+            throw new IllegalArgumentException("channels must be non-negative: " + channels);
+        }
+        if (sampleRate < 0) {
+            throw new IllegalArgumentException("sampleRate must be non-negative: " + sampleRate);
+        }
+        if (bitDepth < 0) {
+            throw new IllegalArgumentException("bitDepth must be non-negative: " + bitDepth);
+        }
+    }
 }

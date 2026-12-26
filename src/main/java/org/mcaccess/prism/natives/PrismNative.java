@@ -221,7 +221,6 @@ public final class PrismNative {
     }
 
     private static MethodHandle adaptSizeTDowncall(MethodHandle mh, FunctionDescriptor descriptor) {
-        MethodType targetType = mh.type();
         List<MemoryLayout> argLayouts = descriptor.argumentLayouts();
         for (int i = 0; i < argLayouts.size(); i++) {
             if (argLayouts.get(i).equals(C_SIZE_T)) {
@@ -378,8 +377,6 @@ public final class PrismNative {
                 FunctionDescriptor.of(C_POINTER, C_POINTER));
         static final MethodHandle PRISM_REGISTRY_BUILDER_FREE = downcall("prism_registry_builder_free",
                 FunctionDescriptor.ofVoid(C_POINTER));
-        static final MethodHandle PRISM_REGISTRY_RETAIN = downcall("prism_registry_retain",
-                FunctionDescriptor.of(C_POINTER, C_POINTER));
         static final MethodHandle PRISM_REGISTRY_RELEASE = downcall("prism_registry_release",
                 FunctionDescriptor.ofVoid(C_POINTER));
 
@@ -390,8 +387,6 @@ public final class PrismNative {
         static final MethodHandle PRISM_LOG = downcall("prism_log",
                 FunctionDescriptor.ofVoid(C_INT, C_POINTER, C_POINTER));
         static final MethodHandle PRISM_LOG_FLUSH = downcall("prism_log_flush",
-                FunctionDescriptor.ofVoid());
-        static final MethodHandle PRISM_LOG_SHUTDOWN = downcall("prism_log_shutdown",
                 FunctionDescriptor.ofVoid());
     }
 
@@ -828,14 +823,6 @@ public final class PrismNative {
         }
     }
 
-    public static MemorySegment prismRegistryRetain(MemorySegment registry) {
-        try {
-            return (MemorySegment) Handles.PRISM_REGISTRY_RETAIN.invokeExact(registry);
-        } catch (Throwable t) {
-            throw sneakyThrow(t);
-        }
-    }
-
     public static void prismRegistryRelease(MemorySegment registry) {
         try {
             Handles.PRISM_REGISTRY_RELEASE.invokeExact(registry);
@@ -871,14 +858,6 @@ public final class PrismNative {
     public static void prismLogFlush() {
         try {
             Handles.PRISM_LOG_FLUSH.invokeExact();
-        } catch (Throwable t) {
-            throw sneakyThrow(t);
-        }
-    }
-
-    public static void prismLogShutdown() {
-        try {
-            Handles.PRISM_LOG_SHUTDOWN.invokeExact();
         } catch (Throwable t) {
             throw sneakyThrow(t);
         }

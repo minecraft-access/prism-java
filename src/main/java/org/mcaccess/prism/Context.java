@@ -35,9 +35,11 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
 public final class Context implements AutoCloseable {
     private static final System.Logger LOG = System.getLogger("org.mcaccess.prism.dispatch");
     private static final long MAX_UINT32 = 0xFFFF_FFFFL;
+    private static final Duration MAX_UINT32_DURATION = Duration.ofMillis(MAX_UINT32);
 
     private final MemorySegment handle;
     private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
+    private final NativeState nativeState;
     private final Cleaner.Cleanable cleanable;
     private volatile boolean closed = false;
 
@@ -45,7 +47,8 @@ public final class Context implements AutoCloseable {
         private final MemorySegment handle;
         private final Arena callbackArena;
         private final AvailabilityDispatcher dispatcher;
-        private final AtomicBoolean freed = new AtomicBoolean(false);
+        private final AtomicBoolean nativeFreed = new AtomicBoolean(false);
+        private final AtomicBoolean dispatcherClosed = new AtomicBoolean(false);
 
         NativeState(MemorySegment handle, Arena callbackArena, AvailabilityDispatcher dispatcher) {
             this.handle = handle;
@@ -53,26 +56,34 @@ public final class Context implements AutoCloseable {
             this.dispatcher = dispatcher;
         }
 
-        @Override
-        public void run() {
-            if (freed.compareAndSet(false, true)) {
+        void shutdownNative() {
+            if (nativeFreed.compareAndSet(false, true)) {
                 try {
                     if (!NativeUtils.isNull(handle)) {
                         // Shut down native context first so the C++ poll thread stops and joins
-                        // before closing the upcall stub arena and stopping the Java dispatcher.
+                        // before closing the upcall stub arena.
                         PrismNative.prismShutdown(handle);
                     }
                 } finally {
-                    try {
-                        if (callbackArena != null) {
-                            callbackArena.close();
-                        }
-                    } finally {
-                        if (dispatcher != null) {
-                            dispatcher.close();
-                        }
+                    if (callbackArena != null) {
+                        callbackArena.close();
                     }
                 }
+            }
+        }
+
+        void closeDispatcher() {
+            if (dispatcherClosed.compareAndSet(false, true) && dispatcher != null) {
+                dispatcher.close();
+            }
+        }
+
+        @Override
+        public void run() {
+            try {
+                shutdownNative();
+            } finally {
+                closeDispatcher();
             }
         }
     }
@@ -102,8 +113,15 @@ public final class Context implements AutoCloseable {
             if (NativeUtils.isNull(ptr)) {
                 throw new PrismException.Internal("PRISM context could not be initialized");
             }
-            this.handle = ptr;
-            this.cleanable = NativeUtils.CLEANER.register(this, new NativeState(ptr, null, null));
+            try {
+                NativeState state = new NativeState(ptr, null, null);
+                this.handle = ptr;
+                this.nativeState = state;
+                this.cleanable = NativeUtils.CLEANER.register(this, state);
+            } catch (Throwable t) {
+                PrismNative.prismShutdown(ptr);
+                throw t;
+            }
             return;
         }
 
@@ -111,6 +129,7 @@ public final class Context implements AutoCloseable {
         AvailabilityDispatcher dispatcher = builder.availabilityListener != null
                 ? new AvailabilityDispatcher(builder.availabilityExecutor)
                 : null;
+        MemorySegment ptr = MemorySegment.NULL;
         try (Arena configArena = Arena.ofConfined()) {
             MemorySegment configSeg = PrismNative.prismConfigInit(configArena);
 
@@ -146,7 +165,6 @@ public final class Context implements AutoCloseable {
                 }
             }
 
-            MemorySegment ptr;
             if (builder.registry != null) {
                 ptr = builder.registry.withNativeHandle(regHandle -> {
                     configSeg.set(PrismNative.C_POINTER, PrismNative.CFG_REGISTRY_OFFSET, regHandle);
@@ -160,14 +178,25 @@ public final class Context implements AutoCloseable {
                 throw new PrismException.Internal("PRISM context could not be initialized");
             }
 
+            NativeState state = new NativeState(ptr, callbackArena, dispatcher);
             this.handle = ptr;
-            this.cleanable = NativeUtils.CLEANER.register(this, new NativeState(ptr, callbackArena, dispatcher));
+            this.nativeState = state;
+            this.cleanable = NativeUtils.CLEANER.register(this, state);
         } catch (Throwable t) {
-            if (callbackArena != null) {
-                callbackArena.close();
-            }
-            if (dispatcher != null) {
-                dispatcher.close();
+            try {
+                if (!NativeUtils.isNull(ptr)) {
+                    PrismNative.prismShutdown(ptr);
+                }
+            } finally {
+                try {
+                    if (callbackArena != null) {
+                        callbackArena.close();
+                    }
+                } finally {
+                    if (dispatcher != null) {
+                        dispatcher.close();
+                    }
+                }
             }
             throw t;
         }
@@ -295,10 +324,10 @@ public final class Context implements AutoCloseable {
      * @return optional containing the backend ID if found
      */
     public Optional<BackendId> findIdOf(String name) {
-        Objects.requireNonNull(name, "name must not be null");
         lock.readLock().lock();
         try {
             checkClosed();
+            Objects.requireNonNull(name, "name must not be null");
             if (name.isEmpty() || name.indexOf('\0') >= 0) {
                 return Optional.empty();
             }
@@ -330,10 +359,10 @@ public final class Context implements AutoCloseable {
      * @return optional containing the backend name if present in the registry
      */
     public Optional<String> findNameOf(BackendId id) {
-        Objects.requireNonNull(id, "id must not be null");
         lock.readLock().lock();
         try {
             checkClosed();
+            Objects.requireNonNull(id, "id must not be null");
             MemorySegment ptr = PrismNative.prismRegistryName(handle, id.id());
             if (NativeUtils.isNull(ptr)) {
                 return Optional.empty();
@@ -362,10 +391,10 @@ public final class Context implements AutoCloseable {
      * @return optional containing the priority if present in the registry
      */
     public OptionalInt findPriorityOf(BackendId id) {
-        Objects.requireNonNull(id, "id must not be null");
         lock.readLock().lock();
         try {
             checkClosed();
+            Objects.requireNonNull(id, "id must not be null");
             int priority = PrismNative.prismRegistryPriority(handle, id.id());
             return priority < 0 ? OptionalInt.empty() : OptionalInt.of(priority);
         } finally {
@@ -380,10 +409,10 @@ public final class Context implements AutoCloseable {
      * @return {@code true} if registered, {@code false} otherwise
      */
     public boolean exists(BackendId id) {
-        Objects.requireNonNull(id, "id must not be null");
         lock.readLock().lock();
         try {
             checkClosed();
+            Objects.requireNonNull(id, "id must not be null");
             return PrismNative.prismRegistryExists(handle, id.id());
         } finally {
             lock.readLock().unlock();
@@ -402,10 +431,10 @@ public final class Context implements AutoCloseable {
      * @return {@code true} if the backend exists and reports runtime availability, {@code false} otherwise
      */
     public boolean isBackendAvailable(BackendId id) {
-        Objects.requireNonNull(id, "id must not be null");
         lock.readLock().lock();
         try {
             checkClosed();
+            Objects.requireNonNull(id, "id must not be null");
             MemorySegment candidate = PrismNative.prismRegistryCreate(handle, id.id());
             if (NativeUtils.isNull(candidate)) {
                 return false;
@@ -430,18 +459,19 @@ public final class Context implements AutoCloseable {
      * @return optional containing the active shared {@link Backend} instance if present
      */
     public Optional<Backend> get(BackendId id) {
-        Objects.requireNonNull(id, "id must not be null");
+        MemorySegment ptr;
         lock.readLock().lock();
         try {
             checkClosed();
-            MemorySegment ptr = PrismNative.prismRegistryGet(handle, id.id());
-            if (NativeUtils.isNull(ptr)) {
-                return Optional.empty();
-            }
-            return Optional.of(new Backend(ptr, false));
+            Objects.requireNonNull(id, "id must not be null");
+            ptr = PrismNative.prismRegistryGet(handle, id.id());
         } finally {
             lock.readLock().unlock();
         }
+        if (NativeUtils.isNull(ptr)) {
+            return Optional.empty();
+        }
+        return Optional.of(new Backend(ptr, false));
     }
 
     /**
@@ -451,21 +481,22 @@ public final class Context implements AutoCloseable {
      * @return newly created and initialized {@link Backend} instance
      */
     public Backend create(BackendId id) {
-        Objects.requireNonNull(id, "id must not be null");
+        MemorySegment ptr;
         lock.readLock().lock();
         try {
             checkClosed();
+            Objects.requireNonNull(id, "id must not be null");
             if (!PrismNative.prismRegistryExists(handle, id.id())) {
                 throw new PrismException.InvalidParam("Unknown backend: " + id);
             }
-            MemorySegment ptr = PrismNative.prismRegistryCreate(handle, id.id());
-            if (NativeUtils.isNull(ptr)) {
-                throw new PrismException.Internal("Failed to create backend: " + id);
-            }
-            return new Backend(ptr, false);
+            ptr = PrismNative.prismRegistryCreate(handle, id.id());
         } finally {
             lock.readLock().unlock();
         }
+        if (NativeUtils.isNull(ptr)) {
+            throw new PrismException.Internal("Failed to create backend: " + id);
+        }
+        return new Backend(ptr, false);
     }
 
     /**
@@ -474,17 +505,18 @@ public final class Context implements AutoCloseable {
      * @return newly created {@link Backend} instance
      */
     public Backend createBest() {
+        MemorySegment ptr;
         lock.readLock().lock();
         try {
             checkClosed();
-            MemorySegment ptr = PrismNative.prismRegistryCreateBest(handle);
-            if (NativeUtils.isNull(ptr)) {
-                throw new PrismException.BackendNotAvailable("No suitable PRISM backend available on this system");
-            }
-            return new Backend(ptr, true);
+            ptr = PrismNative.prismRegistryCreateBest(handle);
         } finally {
             lock.readLock().unlock();
         }
+        if (NativeUtils.isNull(ptr)) {
+            throw new PrismException.BackendNotAvailable("No suitable PRISM backend available on this system");
+        }
+        return new Backend(ptr, true);
     }
 
     /**
@@ -494,21 +526,22 @@ public final class Context implements AutoCloseable {
      * @return acquired {@link Backend} instance
      */
     public Backend acquire(BackendId id) {
-        Objects.requireNonNull(id, "id must not be null");
+        MemorySegment ptr;
         lock.readLock().lock();
         try {
             checkClosed();
+            Objects.requireNonNull(id, "id must not be null");
             if (!PrismNative.prismRegistryExists(handle, id.id())) {
                 throw new PrismException.InvalidParam("Unknown backend: " + id);
             }
-            MemorySegment ptr = PrismNative.prismRegistryAcquire(handle, id.id());
-            if (NativeUtils.isNull(ptr)) {
-                throw new PrismException.Internal("Failed to acquire backend: " + id);
-            }
-            return new Backend(ptr, false);
+            ptr = PrismNative.prismRegistryAcquire(handle, id.id());
         } finally {
             lock.readLock().unlock();
         }
+        if (NativeUtils.isNull(ptr)) {
+            throw new PrismException.Internal("Failed to acquire backend: " + id);
+        }
+        return new Backend(ptr, false);
     }
 
     /**
@@ -517,17 +550,18 @@ public final class Context implements AutoCloseable {
      * @return acquired {@link Backend} instance
      */
     public Backend acquireBest() {
+        MemorySegment ptr;
         lock.readLock().lock();
         try {
             checkClosed();
-            MemorySegment ptr = PrismNative.prismRegistryAcquireBest(handle);
-            if (NativeUtils.isNull(ptr)) {
-                throw new PrismException.BackendNotAvailable("No suitable PRISM backend available on this system");
-            }
-            return new Backend(ptr, true);
+            ptr = PrismNative.prismRegistryAcquireBest(handle);
         } finally {
             lock.readLock().unlock();
         }
+        if (NativeUtils.isNull(ptr)) {
+            throw new PrismException.BackendNotAvailable("No suitable PRISM backend available on this system");
+        }
+        return new Backend(ptr, true);
     }
 
     /**
@@ -566,15 +600,22 @@ public final class Context implements AutoCloseable {
      */
     @Override
     public void close() {
+        boolean shouldClose = false;
         lock.writeLock().lock();
         try {
-            if (closed) {
-                return;
+            if (!closed) {
+                closed = true;
+                shouldClose = true;
+                nativeState.shutdownNative();
             }
-            closed = true;
-            cleanable.clean();
         } finally {
             lock.writeLock().unlock();
+        }
+        // Close/join the Java dispatcher outside the Context write lock so any in-flight
+        // availability callback invoking Context methods immediately sees closed=true
+        // instead of deadlocking on lock.readLock().
+        if (shouldClose) {
+            cleanable.clean();
         }
     }
 
@@ -641,6 +682,10 @@ public final class Context implements AutoCloseable {
         /**
          * Sets a custom {@link Executor} on which availability and baseline callbacks will be
          * invoked, or {@code null} to use the default dedicated coalescing daemon thread.
+         * <p>
+         * Callbacks are serialized (baseline before availability events, at most one callback
+         * running at a time) and coalesced per {@link BackendId} even when a multi-threaded
+         * executor is supplied.
          *
          * @param executor callback executor, or {@code null} for the default dispatcher
          * @return this builder
@@ -718,9 +763,15 @@ public final class Context implements AutoCloseable {
             if (duration.isNegative()) {
                 throw new IllegalArgumentException(name + " must not be negative: " + duration);
             }
-            long millis = duration.toMillis();
-            if (millis > MAX_UINT32) {
+            if (duration.isZero()) {
+                return 0;
+            }
+            if (duration.compareTo(MAX_UINT32_DURATION) > 0) {
                 throw new IllegalArgumentException(name + " exceeds 32-bit millisecond limit: " + duration);
+            }
+            long millis = duration.toMillis();
+            if (millis == 0L) {
+                throw new IllegalArgumentException(name + " must be zero or at least 1 millisecond: " + duration);
             }
             return (int) millis;
         }

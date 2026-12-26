@@ -42,8 +42,13 @@ public final class Registry implements AutoCloseable {
         if (NativeUtils.isNull(handle)) {
             throw new IllegalArgumentException("Registry handle must not be NULL");
         }
-        this.handle = handle;
-        this.cleanable = NativeUtils.CLEANER.register(this, new NativeState(handle));
+        try {
+            this.handle = handle;
+            this.cleanable = NativeUtils.CLEANER.register(this, new NativeState(handle));
+        } catch (Throwable t) {
+            PrismNative.prismRegistryRelease(handle);
+            throw t;
+        }
     }
 
     <T> T withNativeHandle(Function<MemorySegment, T> action) {

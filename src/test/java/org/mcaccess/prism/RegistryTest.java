@@ -20,6 +20,21 @@ class RegistryTest {
         }
     }
 
+    static final class PackagePrivateBackend implements CustomBackend {
+        public PackagePrivateBackend() {
+        }
+
+        @Override
+        public void speak(String text, boolean interrupt) {
+        }
+    }
+
+    public abstract static class AbstractSpeakBackend implements CustomBackend {
+        @Override
+        public void speak(String text, boolean interrupt) {
+        }
+    }
+
     @Test
     void testCustomBackendAutoDerivedFeaturesAndFullLifecycle() {
         AtomicBoolean initialized = new AtomicBoolean(false);
@@ -389,6 +404,83 @@ class RegistryTest {
             );
             assertThatThrownBy(() -> builder.addBackend("BadBackend", 10, MinimalSpeakBackend.class, conflicting))
                     .isInstanceOf(PrismException.InvalidParam.class);
+
+            // Non-public class rejected upfront for no-arg constructor overload
+            assertThatThrownBy(() -> builder.addBackend("NonPublic", 10, PackagePrivateBackend.class))
+                    .isInstanceOf(IllegalArgumentException.class);
+
+            // Abstract class rejected even with Supplier factory
+            assertThatThrownBy(() -> builder.addBackend("Abstract", 10, AbstractSpeakBackend.class, () -> new AbstractSpeakBackend() {}))
+                    .isInstanceOf(IllegalArgumentException.class);
+
+            // Duplicate backend name throws InvalidOperation
+            builder.addBackend("UniqueBackend", 10, MinimalSpeakBackend.class);
+            assertThatThrownBy(() -> builder.addBackend("UniqueBackend", 10, MinimalSpeakBackend.class))
+                    .isInstanceOf(PrismException.InvalidOperation.class);
+        }
+
+        // Closing builder without freezing leaves it closed; closed-state takes precedence over invalid args
+        RegistryBuilder closedBuilder = new RegistryBuilder();
+        closedBuilder.close();
+        assertThat(closedBuilder.isClosed()).isTrue();
+        assertThat(closedBuilder.isFrozen()).isFalse();
+        assertThatThrownBy(() -> closedBuilder.addBackend("", -1, MinimalSpeakBackend.class))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> closedBuilder.addLibrary(Path.of("missing"), -1))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(closedBuilder::freeze)
+                .isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void testCustomBackendExceptionMappingAndDefectiveStrings() {
+        class FaultyBackend implements CustomBackend {
+            @Override
+            public void speak(String text, boolean interrupt) {
+                switch (text) {
+                    case "iae" -> throw new IllegalArgumentException("bad arg");
+                    case "oob" -> throw new IndexOutOfBoundsException("bad index");
+                    case "uoe" -> throw new UnsupportedOperationException("unsupported");
+                    default -> {
+                    }
+                }
+            }
+
+            @Override
+            public String getVoiceName(int voiceIndex) {
+                return switch (voiceIndex) {
+                    case 0 -> null;
+                    case 1 -> "bad\0name";
+                    default -> "ok";
+                };
+            }
+        }
+
+        BackendId id;
+        Registry registry;
+        try (RegistryBuilder builder = new RegistryBuilder()) {
+            id = builder.addBackend(
+                    "Faulty Backend",
+                    5,
+                    FaultyBackend.class,
+                    BackendFeatures.of(BackendFeatures.BIT_REQUIRES_EXPLICIT_SELECTION),
+                    FaultyBackend::new
+            );
+            registry = builder.freeze();
+        }
+
+        try (registry; Context ctx = new Context(registry); Backend backend = ctx.create(id)) {
+            assertThatThrownBy(() -> backend.speak("iae"))
+                    .isInstanceOf(PrismException.InvalidParam.class);
+            assertThatThrownBy(() -> backend.speak("oob"))
+                    .isInstanceOf(PrismException.RangeOutOfBounds.class);
+            assertThatThrownBy(() -> backend.speak("uoe"))
+                    .isInstanceOf(PrismException.NotImplemented.class);
+            assertThatThrownBy(() -> backend.getVoiceName(0))
+                    .isInstanceOf(PrismException.Internal.class);
+            assertThatThrownBy(() -> backend.getVoiceName(1))
+                    .isInstanceOf(PrismException.Internal.class);
+            assertThat(backend.getVoiceName(2)).isEqualTo("ok");
         }
     }
 }

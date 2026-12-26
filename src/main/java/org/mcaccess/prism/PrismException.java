@@ -17,6 +17,7 @@ import java.util.function.Function;
  * {@link Unknown} while preserving the raw numeric code via {@link #getCode()}.
  */
 public abstract sealed class PrismException extends RuntimeException {
+    private static final long serialVersionUID = 1L;
     private static final Map<PrismError, Function<String, PrismException>> ERROR_FACTORIES;
 
     static {
@@ -106,6 +107,8 @@ public abstract sealed class PrismException extends RuntimeException {
 
     /** The backend was not initialized; {@code prism_backend_initialize} was not called or failed. */
     public static final class NotInitialized extends PrismException {
+        private static final long serialVersionUID = 1L;
+
         /**
          * Constructs a {@link NotInitialized} exception.
          *
@@ -118,6 +121,8 @@ public abstract sealed class PrismException extends RuntimeException {
 
     /** An invalid parameter was passed to a function. */
     public static final class InvalidParam extends PrismException {
+        private static final long serialVersionUID = 1L;
+
         /**
          * Constructs an {@link InvalidParam} exception.
          *
@@ -130,6 +135,8 @@ public abstract sealed class PrismException extends RuntimeException {
 
     /** The operation is not supported by the selected backend. */
     public static final class NotImplemented extends PrismException {
+        private static final long serialVersionUID = 1L;
+
         /**
          * Constructs a {@link NotImplemented} exception.
          *
@@ -142,6 +149,8 @@ public abstract sealed class PrismException extends RuntimeException {
 
     /** No voices are available for this backend. */
     public static final class NoVoices extends PrismException {
+        private static final long serialVersionUID = 1L;
+
         /**
          * Constructs a {@link NoVoices} exception.
          *
@@ -154,6 +163,8 @@ public abstract sealed class PrismException extends RuntimeException {
 
     /** The specified voice was not found. */
     public static final class VoiceNotFound extends PrismException {
+        private static final long serialVersionUID = 1L;
+
         /**
          * Constructs a {@link VoiceNotFound} exception.
          *
@@ -166,6 +177,8 @@ public abstract sealed class PrismException extends RuntimeException {
 
     /** Speech synthesis failed. */
     public static final class SpeakFailure extends PrismException {
+        private static final long serialVersionUID = 1L;
+
         /**
          * Constructs a {@link SpeakFailure} exception.
          *
@@ -178,6 +191,8 @@ public abstract sealed class PrismException extends RuntimeException {
 
     /** Memory allocation failed. */
     public static final class MemoryFailure extends PrismException {
+        private static final long serialVersionUID = 1L;
+
         /**
          * Constructs a {@link MemoryFailure} exception.
          *
@@ -190,6 +205,8 @@ public abstract sealed class PrismException extends RuntimeException {
 
     /** A parameter value exceeded its valid range. */
     public static final class RangeOutOfBounds extends PrismException {
+        private static final long serialVersionUID = 1L;
+
         /**
          * Constructs a {@link RangeOutOfBounds} exception.
          *
@@ -202,6 +219,8 @@ public abstract sealed class PrismException extends RuntimeException {
 
     /** An internal backend error occurred. */
     public static final class Internal extends PrismException {
+        private static final long serialVersionUID = 1L;
+
         /**
          * Constructs an {@link Internal} exception.
          *
@@ -214,6 +233,8 @@ public abstract sealed class PrismException extends RuntimeException {
 
     /** Attempted to stop or pause when not speaking. */
     public static final class NotSpeaking extends PrismException {
+        private static final long serialVersionUID = 1L;
+
         /**
          * Constructs a {@link NotSpeaking} exception.
          *
@@ -226,6 +247,8 @@ public abstract sealed class PrismException extends RuntimeException {
 
     /** Attempted to resume when not paused. */
     public static final class NotPaused extends PrismException {
+        private static final long serialVersionUID = 1L;
+
         /**
          * Constructs a {@link NotPaused} exception.
          *
@@ -238,6 +261,8 @@ public abstract sealed class PrismException extends RuntimeException {
 
     /** Attempted to pause when already paused. */
     public static final class AlreadyPaused extends PrismException {
+        private static final long serialVersionUID = 1L;
+
         /**
          * Constructs an {@link AlreadyPaused} exception.
          *
@@ -250,6 +275,8 @@ public abstract sealed class PrismException extends RuntimeException {
 
     /** A string parameter contained invalid UTF-8. */
     public static final class InvalidUtf8 extends PrismException {
+        private static final long serialVersionUID = 1L;
+
         /**
          * Constructs an {@link InvalidUtf8} exception.
          *
@@ -262,6 +289,8 @@ public abstract sealed class PrismException extends RuntimeException {
 
     /** The operation is invalid in the current state. */
     public static final class InvalidOperation extends PrismException {
+        private static final long serialVersionUID = 1L;
+
         /**
          * Constructs an {@link InvalidOperation} exception.
          *
@@ -274,6 +303,8 @@ public abstract sealed class PrismException extends RuntimeException {
 
     /** Attempted to initialize an already-initialized backend. */
     public static final class AlreadyInitialized extends PrismException {
+        private static final long serialVersionUID = 1L;
+
         /**
          * Constructs an {@link AlreadyInitialized} exception.
          *
@@ -286,6 +317,8 @@ public abstract sealed class PrismException extends RuntimeException {
 
     /** The backend is not available on this system. */
     public static final class BackendNotAvailable extends PrismException {
+        private static final long serialVersionUID = 1L;
+
         /**
          * Constructs a {@link BackendNotAvailable} exception.
          *
@@ -298,6 +331,8 @@ public abstract sealed class PrismException extends RuntimeException {
 
     /** An unspecified or unrecognized error occurred. */
     public static final class Unknown extends PrismException {
+        private static final long serialVersionUID = 1L;
+
         /**
          * Constructs an {@link Unknown} exception with error code {@link PrismError#UNKNOWN}.
          *
@@ -311,10 +346,18 @@ public abstract sealed class PrismException extends RuntimeException {
          * Constructs an {@link Unknown} exception preserving an unrecognized raw error code.
          *
          * @param message error description
-         * @param code    raw numeric PRISM error code
+         * @param code    non-zero raw numeric PRISM error code
+         * @throws IllegalArgumentException if {@code code} is {@code 0} ({@code PRISM_OK})
          */
         public Unknown(String message, int code) {
-            super(message, PrismError.UNKNOWN, code);
+            super(message, PrismError.UNKNOWN, validateNonZeroCode(code));
+        }
+
+        private static int validateNonZeroCode(int code) {
+            if (code == PrismError.OK.code()) {
+                throw new IllegalArgumentException("Error code must not be 0 (PRISM_OK)");
+            }
+            return code;
         }
     }
 
@@ -323,6 +366,8 @@ public abstract sealed class PrismException extends RuntimeException {
      * or the parameters reported by the underlying engine were nonsensical.
      */
     public static final class InvalidAudioFormat extends PrismException {
+        private static final long serialVersionUID = 1L;
+
         /**
          * Constructs an {@link InvalidAudioFormat} exception.
          *
@@ -338,6 +383,8 @@ public abstract sealed class PrismException extends RuntimeException {
      * and initializing another instance would exceed it.
      */
     public static final class InternalBackendLimitExceeded extends PrismException {
+        private static final long serialVersionUID = 1L;
+
         /**
          * Constructs an {@link InternalBackendLimitExceeded} exception.
          *
@@ -353,6 +400,8 @@ public abstract sealed class PrismException extends RuntimeException {
      * re-create the backend instance.
      */
     public static final class BackendEnteredUndefinedState extends PrismException {
+        private static final long serialVersionUID = 1L;
+
         /**
          * Constructs a {@link BackendEnteredUndefinedState} exception.
          *
@@ -365,6 +414,8 @@ public abstract sealed class PrismException extends RuntimeException {
 
     /** Failed to load a native plugin library. */
     public static final class LibraryLoadFailed extends PrismException {
+        private static final long serialVersionUID = 1L;
+
         /**
          * Constructs a {@link LibraryLoadFailed} exception.
          *
@@ -377,6 +428,8 @@ public abstract sealed class PrismException extends RuntimeException {
 
     /** A native plugin library is invalid or missing the required {@code prism_plugin_query} symbol. */
     public static final class LibraryInvalid extends PrismException {
+        private static final long serialVersionUID = 1L;
+
         /**
          * Constructs a {@link LibraryInvalid} exception.
          *
@@ -389,6 +442,8 @@ public abstract sealed class PrismException extends RuntimeException {
 
     /** A native plugin has an incompatible ABI version or declined the host. */
     public static final class IncompatibleAbi extends PrismException {
+        private static final long serialVersionUID = 1L;
+
         /**
          * Constructs an {@link IncompatibleAbi} exception.
          *

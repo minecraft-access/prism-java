@@ -8,21 +8,18 @@
         flake-utils.lib.eachDefaultSystem (system:
             let
                 pkgs = import nixpkgs { inherit system; };
+                jdk = pkgs.jdk25;
+                maven = pkgs.maven.override { jdk_headless = jdk; };
             in
             {
-                devShells.default = pkgs.mkShell rec {
-                    buildInputs = with pkgs; [
-                        jetbrains.jdk
-                    ];
-                    nativeBuildInputs = with pkgs.buildPackages; [
-                        jetbrains.jdk
-                        git
+                devShells.default = pkgs.mkShell {
+                    packages = [
+                        jdk
+                        pkgs.git
                         maven
                     ];
 
-                    LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath buildInputs;
-                    C_INCLUDE_PATH = "${pkgs.stdenv.cc.libc.dev}/include";
-                    JAVA_HOME = pkgs.jetbrains.jdk;
+                    JAVA_HOME = jdk;
                 };
             }
         );

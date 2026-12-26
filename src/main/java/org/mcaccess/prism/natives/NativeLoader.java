@@ -5,6 +5,7 @@ import java.io.InputStream;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -126,12 +127,17 @@ public final class NativeLoader {
     }
 
     private static String detectOs() {
-        String osName = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
-        if (osName.contains("win")) {
-            return "windows";
-        }
+        return detectOs(System.getProperty("os.name", ""));
+    }
+
+    static String detectOs(String rawOsName) {
+        String osName = rawOsName == null ? "" : rawOsName.toLowerCase(Locale.ROOT);
+        // Check macOS/Darwin before Windows because "darwin" contains "win".
         if (osName.contains("mac") || osName.contains("darwin")) {
             return "mac";
+        }
+        if (osName.contains("win")) {
+            return "windows";
         }
         if (osName.contains("linux")) {
             return "linux";
@@ -140,7 +146,11 @@ public final class NativeLoader {
     }
 
     private static String detectArch() {
-        String osArch = System.getProperty("os.arch", "").toLowerCase(Locale.ROOT);
+        return detectArch(System.getProperty("os.arch", ""));
+    }
+
+    static String detectArch(String rawOsArch) {
+        String osArch = rawOsArch == null ? "" : rawOsArch.toLowerCase(Locale.ROOT);
         if (osArch.contains("aarch64") || osArch.contains("arm64")) {
             return "aarch64";
         }
@@ -154,7 +164,8 @@ public final class NativeLoader {
         return switch (os) {
             case "windows" -> "prism.dll";
             case "mac" -> "libprism.dylib";
-            default -> "libprism.so";
+            case "linux" -> "libprism.so";
+            default -> System.mapLibraryName("prism");
         };
     }
 
@@ -196,7 +207,7 @@ public final class NativeLoader {
                 if (cached != null) {
                     return cached;
                 }
-            } catch (IOException ignored) {
+            } catch (IOException | InvalidPathException | SecurityException ignored) {
                 // Fall back to a fresh per-process private temp directory below.
             }
         }
@@ -205,26 +216,38 @@ public final class NativeLoader {
     }
 
     private static Path resolveUserCacheRoot() {
-        String os = detectOs();
-        if ("windows".equals(os)) {
-            String localAppData = System.getenv("LOCALAPPDATA");
-            if (localAppData != null && !localAppData.isBlank()) {
-                return Path.of(localAppData, "prism-java", "natives");
+        return resolveUserCacheRoot(
+                detectOs(),
+                System.getenv("LOCALAPPDATA"),
+                System.getenv("XDG_CACHE_HOME"),
+                System.getProperty("user.home")
+        );
+    }
+
+    static Path resolveUserCacheRoot(String os, String localAppData, String xdgCache, String userHome) {
+        try {
+            if ("windows".equals(os)) {
+                if (localAppData != null && !localAppData.isBlank()) {
+                    return Path.of(localAppData.trim(), "prism-java", "natives");
+                }
+            } else if ("mac".equals(os)) {
+                if (userHome != null && !userHome.isBlank()) {
+                    return Path.of(userHome.trim(), "Library", "Caches", "prism-java", "natives");
+                }
+            } else {
+                // Per the XDG Base Directory Specification, relative XDG_CACHE_HOME values must be ignored.
+                if (xdgCache != null && !xdgCache.isBlank()) {
+                    Path xdgPath = Path.of(xdgCache.trim());
+                    if (xdgPath.isAbsolute()) {
+                        return xdgPath.resolve("prism-java").resolve("natives");
+                    }
+                }
+                if (userHome != null && !userHome.isBlank()) {
+                    return Path.of(userHome.trim(), ".cache", "prism-java", "natives");
+                }
             }
-        } else if ("mac".equals(os)) {
-            String home = System.getProperty("user.home");
-            if (home != null && !home.isBlank()) {
-                return Path.of(home, "Library", "Caches", "prism-java", "natives");
-            }
-        } else {
-            String xdgCache = System.getenv("XDG_CACHE_HOME");
-            if (xdgCache != null && !xdgCache.isBlank()) {
-                return Path.of(xdgCache, "prism-java", "natives");
-            }
-            String home = System.getProperty("user.home");
-            if (home != null && !home.isBlank()) {
-                return Path.of(home, ".cache", "prism-java", "natives");
-            }
+        } catch (InvalidPathException | SecurityException ignored) {
+            return null;
         }
         return null;
     }

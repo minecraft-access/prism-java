@@ -1,5 +1,6 @@
 package org.mcaccess.prism;
 
+import java.util.Arrays;
 import java.util.Objects;
 
 /**
@@ -11,10 +12,16 @@ import java.util.Objects;
  */
 public record AudioData(float[] samples, int channels, int sampleRate) {
     /**
-     * Validates non-null sample buffer.
+     * Validates non-null sample buffer and non-negative format parameters.
      */
     public AudioData {
         Objects.requireNonNull(samples, "samples must not be null");
+        if (channels < 0) {
+            throw new IllegalArgumentException("channels must be non-negative: " + channels);
+        }
+        if (sampleRate < 0) {
+            throw new IllegalArgumentException("sampleRate must be non-negative: " + sampleRate);
+        }
     }
 
     /**
@@ -25,5 +32,31 @@ public record AudioData(float[] samples, int channels, int sampleRate) {
      */
     public int frameCount() {
         return channels > 0 ? samples.length / channels : 0;
+    }
+
+    @Override
+    public boolean equals(Object obj) {
+        if (this == obj) {
+            return true;
+        }
+        return obj instanceof AudioData other
+                && channels == other.channels
+                && sampleRate == other.sampleRate
+                && Arrays.equals(samples, other.samples);
+    }
+
+    @Override
+    public int hashCode() {
+        int result = Arrays.hashCode(samples);
+        result = 31 * result + Integer.hashCode(channels);
+        result = 31 * result + Integer.hashCode(sampleRate);
+        return result;
+    }
+
+    @Override
+    public String toString() {
+        return "AudioData[samplesLength=" + samples.length
+                + ", channels=" + channels
+                + ", sampleRate=" + sampleRate + "]";
     }
 }

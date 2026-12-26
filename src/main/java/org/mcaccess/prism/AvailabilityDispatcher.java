@@ -24,10 +24,11 @@ final class AvailabilityDispatcher {
     private final Executor externalExecutor;
     private final AtomicBoolean closed = new AtomicBoolean(false);
 
-    // State used only when running the built-in single-threaded coalescing dispatcher.
+    // Coalescing queue shared by both the built-in daemon worker thread and external executors.
     private final Object monitor = new Object();
     private final LinkedHashMap<BackendId, AvailabilityEvent> pendingEvents = new LinkedHashMap<>();
     private Runnable pendingBaseline;
+    private boolean drainScheduled = false;
     private final Thread workerThread;
 
     AvailabilityDispatcher(Executor externalExecutor) {
@@ -45,24 +46,23 @@ final class AvailabilityDispatcher {
         if (closed.get()) {
             return;
         }
-        if (externalExecutor != null) {
-            try {
-                externalExecutor.execute(() -> {
-                    if (!closed.get()) {
-                        invokeBaseline(baselineCallback);
-                    }
-                });
-            } catch (Throwable t) {
-                LOG.log(System.Logger.Level.ERROR, "Failed to schedule baseline callback", t);
-            }
-            return;
-        }
+        boolean scheduleExternal = false;
         synchronized (monitor) {
             if (closed.get()) {
                 return;
             }
             pendingBaseline = baselineCallback;
-            monitor.notifyAll();
+            if (externalExecutor != null) {
+                if (!drainScheduled) {
+                    drainScheduled = true;
+                    scheduleExternal = true;
+                }
+            } else {
+                monitor.notifyAll();
+            }
+        }
+        if (scheduleExternal) {
+            scheduleExternalRun();
         }
     }
 
@@ -70,25 +70,78 @@ final class AvailabilityDispatcher {
         if (closed.get()) {
             return;
         }
-        if (externalExecutor != null) {
-            try {
-                externalExecutor.execute(() -> {
-                    if (!closed.get()) {
-                        invokeAvailability(listener, id, name, available);
-                    }
-                });
-            } catch (Throwable t) {
-                LOG.log(System.Logger.Level.ERROR, "Failed to schedule availability callback for " + id, t);
-            }
-            return;
-        }
+        boolean scheduleExternal = false;
         synchronized (monitor) {
             if (closed.get()) {
                 return;
             }
             // Coalesce waiting updates for the same backend to the latest observed state.
             pendingEvents.put(id, new AvailabilityEvent(listener, id, name, available));
-            monitor.notifyAll();
+            if (externalExecutor != null) {
+                if (!drainScheduled) {
+                    drainScheduled = true;
+                    scheduleExternal = true;
+                }
+            } else {
+                monitor.notifyAll();
+            }
+        }
+        if (scheduleExternal) {
+            scheduleExternalRun();
+        }
+    }
+
+    private void scheduleExternalRun() {
+        try {
+            externalExecutor.execute(this::drainOneExternal);
+        } catch (Throwable t) {
+            synchronized (monitor) {
+                drainScheduled = false;
+            }
+            LOG.log(System.Logger.Level.ERROR, "Failed to schedule availability dispatch task", t);
+        }
+    }
+
+    private void drainOneExternal() {
+        Runnable baselineToRun = null;
+        AvailabilityEvent eventToRun = null;
+        synchronized (monitor) {
+            if (closed.get()) {
+                drainScheduled = false;
+                return;
+            }
+            if (pendingBaseline != null) {
+                baselineToRun = pendingBaseline;
+                pendingBaseline = null;
+            } else {
+                Iterator<Map.Entry<BackendId, AvailabilityEvent>> it = pendingEvents.entrySet().iterator();
+                if (it.hasNext()) {
+                    eventToRun = it.next().getValue();
+                    it.remove();
+                } else {
+                    drainScheduled = false;
+                    return;
+                }
+            }
+        }
+        try {
+            if (baselineToRun != null) {
+                invokeBaseline(baselineToRun);
+            } else {
+                invokeAvailability(eventToRun.listener(), eventToRun.id(), eventToRun.name(), eventToRun.available());
+            }
+        } finally {
+            boolean scheduleNext = false;
+            synchronized (monitor) {
+                if (!closed.get() && (pendingBaseline != null || !pendingEvents.isEmpty())) {
+                    scheduleNext = true;
+                } else {
+                    drainScheduled = false;
+                }
+            }
+            if (scheduleNext) {
+                scheduleExternalRun();
+            }
         }
     }
 
@@ -148,12 +201,12 @@ final class AvailabilityDispatcher {
         if (!closed.compareAndSet(false, true)) {
             return;
         }
+        synchronized (monitor) {
+            pendingBaseline = null;
+            pendingEvents.clear();
+            monitor.notifyAll();
+        }
         if (workerThread != null) {
-            synchronized (monitor) {
-                pendingBaseline = null;
-                pendingEvents.clear();
-                monitor.notifyAll();
-            }
             // Avoid self-join deadlock when Context.close() is invoked from within a listener.
             if (Thread.currentThread() != workerThread) {
                 try {

@@ -5,6 +5,8 @@ import org.mcaccess.prism.natives.PrismNative;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
 import java.lang.ref.Cleaner;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
@@ -74,8 +76,13 @@ public final class RegistryBuilder implements AutoCloseable {
         if (NativeUtils.isNull(ptr)) {
             throw new PrismException.MemoryFailure("Failed to allocate PRISM registry builder");
         }
-        this.handle = ptr;
-        this.cleanable = NativeUtils.CLEANER.register(this, new NativeState(ptr));
+        try {
+            this.handle = ptr;
+            this.cleanable = NativeUtils.CLEANER.register(this, new NativeState(ptr));
+        } catch (Throwable t) {
+            PrismNative.prismRegistryBuilderFree(ptr);
+            throw t;
+        }
     }
 
     /**
@@ -111,9 +118,13 @@ public final class RegistryBuilder implements AutoCloseable {
             Class<T> backendClass,
             BackendFeatures extraFeatures
     ) {
+        checkUsable();
         Objects.requireNonNull(backendClass, "backendClass must not be null");
-        if (backendClass.isInterface() || Modifier.isAbstract(backendClass.getModifiers())) {
-            throw new IllegalArgumentException("backendClass must be a concrete class: " + backendClass.getName());
+        if (!CustomBackend.class.isAssignableFrom(backendClass)
+                || backendClass == CustomBackend.class
+                || backendClass.isInterface()
+                || Modifier.isAbstract(backendClass.getModifiers())) {
+            throw new IllegalArgumentException("backendClass must be a concrete CustomBackend class: " + backendClass.getName());
         }
         Constructor<T> ctor;
         try {
@@ -123,10 +134,22 @@ public final class RegistryBuilder implements AutoCloseable {
                     "backendClass must have a public no-argument constructor, or supply a factory Supplier: "
                             + backendClass.getName(), e);
         }
+        MethodHandle ctorHandle;
+        try {
+            ctorHandle = MethodHandles.publicLookup().unreflectConstructor(ctor);
+        } catch (IllegalAccessException e) {
+            throw new IllegalArgumentException(
+                    "backendClass and its no-argument constructor must be publicly accessible (and exported), or supply a factory Supplier: "
+                            + backendClass.getName(), e);
+        }
         Supplier<T> factory = () -> {
             try {
-                return ctor.newInstance();
-            } catch (ReflectiveOperationException e) {
+                @SuppressWarnings("unchecked")
+                T instance = (T) ctorHandle.invoke();
+                return instance;
+            } catch (RuntimeException | Error e) {
+                throw e;
+            } catch (Throwable e) {
                 throw new RuntimeException("Failed to instantiate custom backend " + backendClass.getName(), e);
             }
         };
@@ -180,13 +203,17 @@ public final class RegistryBuilder implements AutoCloseable {
             BackendFeatures extraFeatures,
             Supplier<? extends T> factory
     ) {
+        checkUsable();
         NativeUtils.validateNonEmptyCString(name, "Backend name");
         if (priority < 0) {
             throw new IllegalArgumentException("priority must be non-negative: " + priority);
         }
         Objects.requireNonNull(backendClass, "backendClass must not be null");
-        if (backendClass == CustomBackend.class || backendClass.isInterface()) {
-            throw new IllegalArgumentException("backendClass must be a CustomBackend implementation class: " + backendClass.getName());
+        if (!CustomBackend.class.isAssignableFrom(backendClass)
+                || backendClass == CustomBackend.class
+                || backendClass.isInterface()
+                || Modifier.isAbstract(backendClass.getModifiers())) {
+            throw new IllegalArgumentException("backendClass must be a concrete CustomBackend class: " + backendClass.getName());
         }
         Objects.requireNonNull(extraFeatures, "extraFeatures must not be null");
         Objects.requireNonNull(factory, "factory must not be null");
@@ -273,6 +300,7 @@ public final class RegistryBuilder implements AutoCloseable {
      * @return number of backends loaded from the library
      */
     public int addLibrary(Path path, int priorityOverride) {
+        checkUsable();
         if (priorityOverride < 0) {
             throw new IllegalArgumentException("priorityOverride must be non-negative: " + priorityOverride);
         }
@@ -280,6 +308,7 @@ public final class RegistryBuilder implements AutoCloseable {
     }
 
     private int addLibraryInternal(Path path, int priorityOverride) {
+        checkUsable();
         Objects.requireNonNull(path, "path must not be null");
         String rawPath = path.toString();
         NativeUtils.validateNonEmptyCString(rawPath, "Library path");
@@ -765,7 +794,8 @@ public final class RegistryBuilder implements AutoCloseable {
                 action.run();
                 return PrismError.OK.code();
             } catch (PrismException pe) {
-                return pe.getCode();
+                int code = pe.getCode();
+                return code == PrismError.OK.code() ? PrismError.UNKNOWN.code() : code;
             } catch (UnsupportedOperationException e) {
                 return PrismError.NOT_IMPLEMENTED.code();
             } catch (IndexOutOfBoundsException e) {

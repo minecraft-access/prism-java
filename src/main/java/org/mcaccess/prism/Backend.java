@@ -13,7 +13,6 @@ import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -68,8 +67,13 @@ public final class Backend implements AutoCloseable {
             }
         }
 
-        this.handle = handle;
-        this.cleanable = NativeUtils.CLEANER.register(this, new NativeState(handle));
+        try {
+            this.handle = handle;
+            this.cleanable = NativeUtils.CLEANER.register(this, new NativeState(handle));
+        } catch (Throwable t) {
+            PrismNative.prismBackendFree(handle);
+            throw t;
+        }
     }
 
     /**
@@ -147,12 +151,12 @@ public final class Backend implements AutoCloseable {
      * @param callback consumer called with audio sample chunks
      */
     public void speakToMemory(String text, AudioCallback callback) {
-        Objects.requireNonNull(callback, "callback must not be null");
         AtomicReference<Throwable> callbackError = new AtomicReference<>();
 
         lock.lock();
         try {
             checkClosed();
+            Objects.requireNonNull(callback, "callback must not be null");
             NativeUtils.validateNonEmptyCString(text, "Text");
 
             // Use an automatic arena for the upcall stub so native worker threads can invoke it
@@ -166,16 +170,36 @@ public final class Backend implements AutoCloseable {
                                 return;
                             }
                             try {
-                                int count = Math.toIntExact(sampleCount);
+                                if (sampleCount < 0L || sampleCount > Integer.MAX_VALUE) {
+                                    throw new PrismException.InvalidAudioFormat(
+                                            "Audio chunk sample count out of range: " + Long.toUnsignedString(sampleCount)
+                                    );
+                                }
+                                if (channels < 0L || channels > Integer.MAX_VALUE) {
+                                    throw new PrismException.InvalidAudioFormat(
+                                            "Audio channel count out of range: " + Long.toUnsignedString(channels)
+                                    );
+                                }
+                                if (sampleRate < 0L || sampleRate > Integer.MAX_VALUE) {
+                                    throw new PrismException.InvalidAudioFormat(
+                                            "Audio sample rate out of range: " + Long.toUnsignedString(sampleRate)
+                                    );
+                                }
+                                int count = (int) sampleCount;
                                 float[] samples = new float[count];
-                                if (count > 0 && !NativeUtils.isNull(samplesPtr)) {
+                                if (count > 0) {
+                                    if (NativeUtils.isNull(samplesPtr)) {
+                                        throw new PrismException.InvalidAudioFormat(
+                                                "Native backend delivered null audio buffer with non-zero sample count"
+                                        );
+                                    }
                                     long byteCount = (long) count * Float.BYTES;
                                     MemorySegment src = samplesPtr.byteSize() >= byteCount
                                             ? samplesPtr
                                             : samplesPtr.reinterpret(byteCount);
                                     MemorySegment.copy(src, ValueLayout.JAVA_FLOAT, 0, samples, 0, count);
                                 }
-                                callback.onAudioData(samples, Math.toIntExact(channels), Math.toIntExact(sampleRate));
+                                callback.onAudioData(samples, (int) channels, (int) sampleRate);
                             } catch (Throwable t) {
                                 callbackError.compareAndSet(null, t);
                             }
@@ -183,9 +207,13 @@ public final class Backend implements AutoCloseable {
                         callbackArena
                 );
 
-                int res = PrismNative.prismBackendSpeakToMemory(handle, textSeg, callbackStub, MemorySegment.NULL);
-                Reference.reachabilityFence(callbackArena);
-                Reference.reachabilityFence(callbackStub);
+                int res;
+                try {
+                    res = PrismNative.prismBackendSpeakToMemory(handle, textSeg, callbackStub, MemorySegment.NULL);
+                } finally {
+                    Reference.reachabilityFence(callbackArena);
+                    Reference.reachabilityFence(callbackStub);
+                }
 
                 Throwable error = callbackError.get();
                 if (error != null) {
@@ -210,31 +238,29 @@ public final class Backend implements AutoCloseable {
      */
     public AudioData speakToMemory(String text) {
         List<float[]> chunks = new ArrayList<>();
-        AtomicInteger totalSamples = new AtomicInteger();
-        AtomicInteger channelsRef = new AtomicInteger();
-        AtomicInteger sampleRateRef = new AtomicInteger();
+        long[] meta = new long[3]; // [0] totalSamples, [1] channels, [2] sampleRate
         Object chunkLock = new Object();
 
         speakToMemory(text, (samples, channels, sampleRate) -> {
             synchronized (chunkLock) {
-                channelsRef.set(channels);
-                sampleRateRef.set(sampleRate);
+                meta[1] = channels;
+                meta[2] = sampleRate;
                 if (samples.length > 0) {
                     chunks.add(samples);
-                    totalSamples.addAndGet(samples.length);
+                    meta[0] += samples.length;
                 }
             }
         });
 
         synchronized (chunkLock) {
-            int total = totalSamples.get();
+            int total = Math.toIntExact(meta[0]);
             float[] combined = total == 0 ? new float[0] : new float[total];
             int offset = 0;
             for (float[] chunk : chunks) {
                 System.arraycopy(chunk, 0, combined, offset, chunk.length);
                 offset += chunk.length;
             }
-            return new AudioData(combined, channelsRef.get(), sampleRateRef.get());
+            return new AudioData(combined, (int) meta[1], (int) meta[2]);
         }
     }
 
@@ -574,10 +600,10 @@ public final class Backend implements AutoCloseable {
      * @return optional containing the first matching {@link Voice}
      */
     public Optional<Voice> findVoice(String pattern) {
-        Objects.requireNonNull(pattern, "pattern must not be null");
         lock.lock();
         try {
             checkClosed();
+            Objects.requireNonNull(pattern, "pattern must not be null");
             if (pattern.isEmpty()) {
                 return Optional.empty();
             }
@@ -602,10 +628,10 @@ public final class Backend implements AutoCloseable {
      * @return optional containing the first matching {@link Voice}
      */
     public Optional<Voice> findVoiceByLanguage(String languagePrefix) {
-        Objects.requireNonNull(languagePrefix, "languagePrefix must not be null");
         lock.lock();
         try {
             checkClosed();
+            Objects.requireNonNull(languagePrefix, "languagePrefix must not be null");
             if (languagePrefix.isEmpty()) {
                 return Optional.empty();
             }

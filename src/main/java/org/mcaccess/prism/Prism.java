@@ -136,6 +136,10 @@ public final class Prism {
      * <p>
      * Messages are delivered on PRISM's internal logging thread. Callbacks should return
      * quickly and must not call {@link #log(LogLevel, String, String)} or {@link #flushLog()}.
+     * <p>
+     * Note that native PRISM evaluates the {@code PRISM_LOG} environment variable lazily on the
+     * first {@link Context} initialization; when combining {@code PRISM_LOG} with a Java log
+     * callback, install the callback after creating a {@link Context} (or re-install it afterward).
      *
      * @param callback log callback, or {@code null} to restore the previous native handler
      * @return the previously registered Java {@link LogCallback}, or {@code null} if none was set
@@ -147,17 +151,21 @@ public final class Prism {
             if (callback != null) {
                 ensureLogStubLocked();
                 logCallback = callback;
-                if (!javaHandlerInstalled) {
-                    try (Arena arena = Arena.ofConfined()) {
-                        MemorySegment next = arena.allocate(PrismNative.PRISM_LOG_HANDLER_LAYOUT);
-                        next.set(PrismNative.C_POINTER, PrismNative.LOG_HANDLER_FN_OFFSET, logStub);
-                        next.set(PrismNative.C_POINTER, PrismNative.LOG_HANDLER_USERDATA_OFFSET, MemorySegment.NULL);
-                        MemorySegment prevNative = PrismNative.prismSetLogHandler(arena, next);
-                        savedNativeLogFn = prevNative.get(PrismNative.C_POINTER, PrismNative.LOG_HANDLER_FN_OFFSET);
-                        savedNativeLogUserdata = prevNative.get(PrismNative.C_POINTER, PrismNative.LOG_HANDLER_USERDATA_OFFSET);
+                // Always install logStub into native PRISM so we recover cleanly if native code
+                // (such as PRISM_LOG initialization during the first prism_init) replaced the handler.
+                try (Arena arena = Arena.ofConfined()) {
+                    MemorySegment next = arena.allocate(PrismNative.PRISM_LOG_HANDLER_LAYOUT);
+                    next.set(PrismNative.C_POINTER, PrismNative.LOG_HANDLER_FN_OFFSET, logStub);
+                    next.set(PrismNative.C_POINTER, PrismNative.LOG_HANDLER_USERDATA_OFFSET, MemorySegment.NULL);
+                    MemorySegment prevNative = PrismNative.prismSetLogHandler(arena, next);
+                    MemorySegment prevFn = prevNative.get(PrismNative.C_POINTER, PrismNative.LOG_HANDLER_FN_OFFSET);
+                    MemorySegment prevUserdata = prevNative.get(PrismNative.C_POINTER, PrismNative.LOG_HANDLER_USERDATA_OFFSET);
+                    if (!javaHandlerInstalled || prevFn.address() != logStub.address()) {
+                        savedNativeLogFn = prevFn;
+                        savedNativeLogUserdata = prevUserdata;
                     }
-                    javaHandlerInstalled = true;
                 }
+                javaHandlerInstalled = true;
             } else {
                 uninstallJavaHandlerLocked();
             }

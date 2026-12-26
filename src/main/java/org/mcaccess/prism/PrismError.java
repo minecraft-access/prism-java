@@ -88,6 +88,7 @@ public enum PrismError {
      * @return human-readable error message
      */
     public String getMessage() {
+        NativeUtils.ensureLoaded();
         String msg = NativeUtils.readCString(PrismNative.prismErrorString(code));
         return msg.isEmpty() ? "Unknown error (" + code + ")" : msg;
     }

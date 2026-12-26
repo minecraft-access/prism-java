@@ -75,6 +75,10 @@ class PrismExceptionTest {
                     assertThat(pe.getError()).isEqualTo(PrismError.UNKNOWN);
                     assertThat(classify(pe)).isEqualTo(PrismError.UNKNOWN);
                 });
+
+        // Unknown must reject PRISM_OK (0)
+        assertThatThrownBy(() -> new PrismException.Unknown("invalid zero code", 0))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     // Verifies exhaustive sealed pattern matching without a default branch.

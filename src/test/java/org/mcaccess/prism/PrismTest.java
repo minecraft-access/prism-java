@@ -4,7 +4,10 @@ import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -185,9 +188,26 @@ class PrismTest {
         // Closed backend must always fail with IllegalStateException before parameter validation.
         assertThatThrownBy(() -> backend.speak(""))
                 .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> backend.speakToMemory("text", null))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> backend.findVoice(null))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> backend.findVoiceByLanguage(null))
+                .isInstanceOf(IllegalStateException.class);
         assertThatThrownBy(() -> backend.setVolume(-1.0f))
                 .isInstanceOf(IllegalStateException.class);
         assertThatThrownBy(() -> backend.setVoice(-1))
+                .isInstanceOf(IllegalStateException.class);
+
+        Context closedCtx = new Context();
+        closedCtx.close();
+        assertThatThrownBy(() -> closedCtx.findIdOf(null))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> closedCtx.create(null))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> closedCtx.acquire(null))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> closedCtx.exists(null))
                 .isInstanceOf(IllegalStateException.class);
     }
 
@@ -358,5 +378,204 @@ class PrismTest {
             Prism.uninstallLogging();
             Prism.setLogLevel(previousLevel);
         }
+    }
+
+    @Test
+    void testAudioDataAndAudioFormatValueSemantics() {
+        AudioData a = new AudioData(new float[]{0.25f, -0.5f}, 1, 22050);
+        AudioData b = new AudioData(new float[]{0.25f, -0.5f}, 1, 22050);
+        AudioData c = new AudioData(new float[]{0.25f, 0.5f}, 1, 22050);
+
+        assertThat(a).isEqualTo(b);
+        assertThat(a.hashCode()).isEqualTo(b.hashCode());
+        assertThat(a).isNotEqualTo(c);
+        assertThat(a.toString()).contains("samplesLength=2").contains("channels=1").contains("sampleRate=22050");
+
+        assertThatThrownBy(() -> new AudioData(new float[0], -1, 22050))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new AudioData(new float[0], 1, -1))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new AudioFormat(-1, 22050, 16))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new AudioFormat(1, -1, 16))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new AudioFormat(1, 22050, -1))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void testPrismVersionValidationAndComparison() {
+        PrismVersion v018 = new PrismVersion(0, 18, 4, "0.18.4");
+        PrismVersion v100rc = new PrismVersion(1, 0, 0, "1.0.0-rc.1");
+        PrismVersion v100 = new PrismVersion(1, 0, 0, "1.0.0");
+
+        assertThat(v018).isLessThan(v100rc);
+        assertThat(v100rc.compareTo(v100)).isZero();
+        assertThat(v100rc).isNotEqualTo(v100);
+        assertThat(new PrismVersion(255, 255, 255, "255.255.255").encoded()).isEqualTo(0x00FF_FFFF);
+
+        assertThatThrownBy(() -> new PrismVersion(-1, 0, 0, "-1.0.0"))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new PrismVersion(256, 0, 0, "256.0.0"))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new PrismVersion(0, 256, 0, "0.256.0"))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new PrismVersion(0, 0, 256, "0.0.256"))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void testContextBuilderDurationValidation() {
+        Context.Builder builder = Context.builder();
+        assertThatThrownBy(() -> builder.withPollInterval(Duration.ofMillis(-1)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> builder.withPollInterval(Duration.ofSeconds(Long.MAX_VALUE)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> builder.withPollInterval(Duration.ofNanos(500_000)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> builder.withBackoffMax(Duration.ofNanos(1)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> builder.withBackoffMax(Duration.ofMillis(0x1_0000_0000L)))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        // Zero and valid uint32 millisecond durations must succeed
+        builder.withPollInterval(Duration.ZERO);
+        builder.withBackoffMax(Duration.ofMillis(0xFFFF_FFFFL));
+    }
+
+    @Test
+    void testContextCloseDoesNotDeadlockWhenCallbackInvokesContext() throws Exception {
+        CountDownLatch callbackEntered = new CountDownLatch(1);
+        CountDownLatch allowCallbackToQuery = new CountDownLatch(1);
+        CountDownLatch callbackFinished = new CountDownLatch(1);
+        AtomicReference<Context> ctxRef = new AtomicReference<>();
+        AtomicReference<Throwable> queryError = new AtomicReference<>();
+
+        Context ctx = Context.builder()
+                .withPollInterval(Duration.ofMillis(50))
+                .withAutoPowerManage(false)
+                .withAvailabilityListener((id, name, avail) -> {})
+                .withBaselineCallback(() -> {
+                    callbackEntered.countDown();
+                    try {
+                        allowCallbackToQuery.await(2, TimeUnit.SECONDS);
+                        Context c = ctxRef.get();
+                        if (c != null) {
+                            c.getBackendsCount();
+                        }
+                    } catch (Throwable t) {
+                        queryError.set(t);
+                    } finally {
+                        callbackFinished.countDown();
+                    }
+                })
+                .build();
+        ctxRef.set(ctx);
+
+        assertThat(callbackEntered.await(5, TimeUnit.SECONDS)).isTrue();
+        Thread closer = new Thread(() -> {
+            // Release the callback right as close() starts so it races into Context.getBackendsCount().
+            allowCallbackToQuery.countDown();
+            ctx.close();
+        }, "test-context-closer");
+
+        long startNanos = System.nanoTime();
+        closer.start();
+        closer.join(3_000L);
+        long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+
+        assertThat(closer.isAlive()).isFalse();
+        assertThat(callbackFinished.await(2, TimeUnit.SECONDS)).isTrue();
+        assertThat(elapsedMs).isLessThan(3_000L);
+        assertThat(ctx.isClosed()).isTrue();
+        // Either callback ran before close or immediately observed IllegalStateException without deadlocking.
+        if (queryError.get() != null) {
+            assertThat(queryError.get()).isInstanceOf(IllegalStateException.class);
+        }
+    }
+
+    @Test
+    void testAvailabilityTransitionsAndMultiThreadedExecutorOrdering() throws Exception {
+        AtomicBoolean supported = new AtomicBoolean(false);
+        class DynamicAvailabilityBackend implements CustomBackend {
+            @Override
+            public boolean isSupported() {
+                return supported.get();
+            }
+
+            @Override
+            public void speak(String text, boolean interrupt) {
+            }
+        }
+
+        BackendId dynamicId;
+        Registry registry;
+        try (RegistryBuilder builder = new RegistryBuilder()) {
+            dynamicId = builder.addBackend(
+                    "Dynamic Availability Test",
+                    10,
+                    DynamicAvailabilityBackend.class,
+                    BackendFeatures.of(BackendFeatures.BIT_REQUIRES_EXPLICIT_SELECTION),
+                    DynamicAvailabilityBackend::new
+            );
+            registry = builder.freeze();
+        }
+
+        ExecutorService pool = Executors.newFixedThreadPool(4);
+        List<String> events = new CopyOnWriteArrayList<>();
+        AtomicInteger concurrentCallbacks = new AtomicInteger();
+        AtomicBoolean overlapDetected = new AtomicBoolean(false);
+        CountDownLatch baselineLatch = new CountDownLatch(1);
+        CountDownLatch becameAvailable = new CountDownLatch(1);
+        CountDownLatch becameUnavailable = new CountDownLatch(1);
+
+        try (registry; Context ctx = Context.builder()
+                .withRegistry(registry)
+                .withPollInterval(Duration.ofMillis(25))
+                .withDebounceSamples(1)
+                .withAutoPowerManage(false)
+                .withAvailabilityExecutor(pool)
+                .withBaselineCallback(() -> {
+                    if (concurrentCallbacks.incrementAndGet() > 1) {
+                        overlapDetected.set(true);
+                    }
+                    try {
+                        events.add("baseline");
+                        baselineLatch.countDown();
+                    } finally {
+                        concurrentCallbacks.decrementAndGet();
+                    }
+                })
+                .withAvailabilityListener((id, name, avail) -> {
+                    if (!id.equals(dynamicId)) {
+                        return;
+                    }
+                    if (concurrentCallbacks.incrementAndGet() > 1) {
+                        overlapDetected.set(true);
+                    }
+                    try {
+                        events.add("avail:" + avail);
+                        if (avail) {
+                            becameAvailable.countDown();
+                        } else {
+                            becameUnavailable.countDown();
+                        }
+                    } finally {
+                        concurrentCallbacks.decrementAndGet();
+                    }
+                })
+                .build()) {
+            assertThat(baselineLatch.await(5, TimeUnit.SECONDS)).isTrue();
+            supported.set(true);
+            assertThat(becameAvailable.await(5, TimeUnit.SECONDS)).isTrue();
+            supported.set(false);
+            assertThat(becameUnavailable.await(5, TimeUnit.SECONDS)).isTrue();
+        } finally {
+            pool.shutdown();
+            assertThat(pool.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+        }
+
+        assertThat(overlapDetected.get()).isFalse();
+        assertThat(events).containsExactly("baseline", "avail:true", "avail:false");
     }
 }
