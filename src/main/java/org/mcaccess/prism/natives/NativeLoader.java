@@ -102,19 +102,28 @@ public final class NativeLoader {
             return;
         }
 
+        String resourcePath = switch (os) {
+            case "windows" -> "/natives/windows/" + arch + "/prism.dll";
+            case "linux" -> "/natives/linux/" + arch + "/libprism.so";
+            case "mac" -> "/natives/mac/libprism.dylib";
+            default -> null;
+        };
+        if (resourcePath == null) {
+            System.loadLibrary("prism");
+            return;
+        }
+
+        String fileName = libraryFileName(os);
         try {
-            if ("windows".equals(os)) {
-                loadBundled("/natives/windows/" + arch + "/prism.dll", "prism.dll");
-            } else if ("linux".equals(os)) {
-                loadBundled("/natives/linux/" + arch + "/libprism.so", "libprism.so");
-            } else if ("mac".equals(os)) {
-                loadBundled("/natives/mac/libprism.dylib", "libprism.dylib");
-            } else {
-                System.loadLibrary("prism");
+            Path prismPath = extractResource(resourcePath, fileName);
+            if (prismPath != null) {
+                System.load(prismPath.toAbsolutePath().toString());
+                return;
             }
         } catch (UnsatisfiedLinkError | IOException | RuntimeException primaryError) {
             try {
                 System.loadLibrary("prism");
+                return;
             } catch (UnsatisfiedLinkError | RuntimeException fallbackError) {
                 primaryError.addSuppressed(fallbackError);
                 UnsatisfiedLinkError error = new UnsatisfiedLinkError(
@@ -124,6 +133,7 @@ public final class NativeLoader {
                 throw error;
             }
         }
+        System.loadLibrary("prism");
     }
 
     private static String detectOs() {
@@ -174,15 +184,6 @@ public final class NativeLoader {
             return path.resolve(libraryFileName(os));
         }
         return path;
-    }
-
-    private static void loadBundled(String resourcePath, String fileName) throws IOException {
-        Path prismPath = extractResource(resourcePath, fileName);
-        if (prismPath != null) {
-            System.load(prismPath.toAbsolutePath().toString());
-        } else {
-            System.loadLibrary("prism");
-        }
     }
 
     /**
@@ -252,7 +253,7 @@ public final class NativeLoader {
         return null;
     }
 
-    private static Path extractToPrivateCache(Path cacheRoot, String expectedHash, String fileName, byte[] bytes)
+    static Path extractToPrivateCache(Path cacheRoot, String expectedHash, String fileName, byte[] bytes)
             throws IOException {
         Path cacheDir = cacheRoot.resolve(expectedHash);
         ensurePrivateDirectory(cacheRoot);
@@ -289,7 +290,7 @@ public final class NativeLoader {
         return target;
     }
 
-    private static Path extractToPrivateTempDir(String fileName, byte[] bytes) throws IOException {
+    static Path extractToPrivateTempDir(String fileName, byte[] bytes) throws IOException {
         Path dir = POSIX
                 ? Files.createTempDirectory("prism-native-", PosixFilePermissions.asFileAttribute(OWNER_ONLY_DIR))
                 : Files.createTempDirectory("prism-native-");
@@ -298,8 +299,10 @@ public final class NativeLoader {
         if (POSIX) {
             Files.setPosixFilePermissions(target, OWNER_ONLY_LIB);
         }
-        target.toFile().deleteOnExit();
+        // DeleteOnExitHook deletes registered paths in reverse (LIFO) order, so register the
+        // parent directory before the file inside it.
         dir.toFile().deleteOnExit();
+        target.toFile().deleteOnExit();
         return target;
     }
 
@@ -326,7 +329,7 @@ public final class NativeLoader {
         return Files.createTempFile(dir, prefix, suffix);
     }
 
-    private static boolean isVerifiedRegularFile(Path target, long expectedLength, String expectedHash)
+    static boolean isVerifiedRegularFile(Path target, long expectedLength, String expectedHash)
             throws IOException {
         if (!Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS)) {
             return false;
@@ -337,7 +340,7 @@ public final class NativeLoader {
         return expectedHash.equals(sha256Hex(Files.readAllBytes(target)));
     }
 
-    private static String sha256Hex(byte[] data) {
+    static String sha256Hex(byte[] data) {
         try {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
             return HexFormat.of().formatHex(digest.digest(data));

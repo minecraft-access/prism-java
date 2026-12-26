@@ -87,6 +87,7 @@
                 <version>3.12.0</version>
                 <configuration>
                     <excludePackageNames>org.mcaccess.prism.natives</excludePackageNames>
+                    <failOnWarnings>true</failOnWarnings>
                 </configuration>
                 <executions>
                     <execution>

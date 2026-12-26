@@ -6,8 +6,10 @@ import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -213,20 +215,22 @@ class PrismTest {
 
     @Test
     void testVersion() {
-        assertThat(Prism.getVersion()).isGreaterThan(0);
-        assertThat(Prism.getVersionString()).isEqualTo("0.18.4");
+        int rawVersion = Prism.getVersion();
+        String versionString = Prism.getVersionString();
+        assertThat(rawVersion).isGreaterThan(0);
+        assertThat(versionString).isNotBlank();
 
         PrismVersion version = Prism.getPrismVersion();
-        assertThat(version.major()).isEqualTo(0);
-        assertThat(version.minor()).isEqualTo(18);
-        assertThat(version.patch()).isEqualTo(4);
-        assertThat(version.versionString()).isEqualTo("0.18.4");
-        assertThat(version.encoded()).isEqualTo(Prism.getVersion());
-        assertThat(version.toString()).isEqualTo("0.18.4");
+        assertThat(version.encoded()).isEqualTo(rawVersion);
+        assertThat(version.versionString()).isEqualTo(versionString);
+        assertThat(version.toString()).isEqualTo(versionString);
+        String expectedPrefix = version.major() + "." + version.minor() + "." + version.patch();
+        assertThat(versionString).startsWith(expectedPrefix);
+        assertThat(version).isGreaterThanOrEqualTo(new PrismVersion(0, 18, 4, "0.18.4"));
     }
 
     @Test
-    void testNoSpeechBackendAndFeatureFlags() {
+    void testNoSpeechBackendFullFeatureSurface() {
         try (Context ctx = new Context()) {
             assertThat(ctx.exists(BackendId.NO_SPEECH)).isTrue();
             try (Backend noSpeech = ctx.create(BackendId.NO_SPEECH)) {
@@ -235,8 +239,64 @@ class PrismTest {
                 assertThat(features.isSupportedAtRuntime()).isTrue();
                 assertThat(features.requiresExplicitSelection()).isTrue();
                 assertThat(features.supportsSpeak()).isTrue();
-                noSpeech.speak("Silent test");
+                assertThat(features.supportsSpeakToMemory()).isTrue();
+                assertThat(features.supportsBraille()).isTrue();
+                assertThat(features.supportsOutput()).isTrue();
+                assertThat(features.supportsPause()).isTrue();
+                assertThat(features.supportsResume()).isTrue();
+
+                // Volume, rate, pitch round-trip
+                noSpeech.setVolume(0.25f);
+                assertThat(noSpeech.getVolume()).isEqualTo(0.25f);
+                noSpeech.setRate(0.5f);
+                assertThat(noSpeech.getRate()).isEqualTo(0.5f);
+                noSpeech.setPitch(0.75f);
+                assertThat(noSpeech.getPitch()).isEqualTo(0.75f);
+
+                // Braille & output
+                noSpeech.braille("Braille test");
+                noSpeech.output("Output test", true);
                 noSpeech.stop();
+
+                // Speaking, pause, resume, error state transitions
+                assertThat(noSpeech.isSpeaking()).isFalse();
+                assertThatThrownBy(noSpeech::pause).isInstanceOf(PrismException.NotSpeaking.class);
+                assertThatThrownBy(noSpeech::resume).isInstanceOf(PrismException.NotPaused.class);
+
+                noSpeech.speak("A sufficiently long utterance so No Speech remains speaking while paused and resumed", true);
+                assertThat(noSpeech.isSpeaking()).isTrue();
+                noSpeech.pause();
+                assertThat(noSpeech.isSpeaking()).isFalse();
+                assertThatThrownBy(noSpeech::pause).isInstanceOf(PrismException.AlreadyPaused.class);
+                noSpeech.resume();
+                assertThat(noSpeech.isSpeaking()).isTrue();
+                noSpeech.stop();
+                assertThat(noSpeech.isSpeaking()).isFalse();
+
+                // Voices & audio format
+                noSpeech.refreshVoices();
+                assertThat(noSpeech.getVoicesCount()).isEqualTo(1);
+                assertThat(noSpeech.getVoices()).containsExactly(new Voice(0, "No Speech", "und"));
+                assertThat(noSpeech.getVoice()).isEqualTo(0);
+                noSpeech.setVoice(0);
+                assertThat(noSpeech.findVoice("speech")).contains(new Voice(0, "No Speech", "und"));
+                assertThat(noSpeech.findVoiceByLanguage("und")).contains(new Voice(0, "No Speech", "und"));
+                assertThat(noSpeech.getAudioFormat()).isEqualTo(new AudioFormat(1, 22050, 16));
+
+                // Speak to memory (streaming + buffered)
+                AtomicInteger streamedSamples = new AtomicInteger();
+                noSpeech.speakToMemory("Streaming synthesis", (samples, channels, sampleRate) -> {
+                    assertThat(channels).isEqualTo(1);
+                    assertThat(sampleRate).isEqualTo(22050);
+                    streamedSamples.addAndGet(samples.length);
+                });
+                assertThat(streamedSamples.get()).isGreaterThan(0);
+
+                AudioData audio = noSpeech.speakToMemory("Buffered synthesis");
+                assertThat(audio.channels()).isEqualTo(1);
+                assertThat(audio.sampleRate()).isEqualTo(22050);
+                assertThat(audio.samples().length).isGreaterThan(0);
+                assertThat(audio.frameCount()).isEqualTo(audio.samples().length);
             }
         }
     }
@@ -377,6 +437,127 @@ class PrismTest {
         } finally {
             Prism.uninstallLogging();
             Prism.setLogLevel(previousLevel);
+        }
+    }
+
+    @Test
+    void testLogCallbackExceptionResilienceAndReentrancyGuard() {
+        LogLevel previousLevel = Prism.setLogLevel(LogLevel.INFO);
+        AtomicInteger delivered = new AtomicInteger();
+        List<Throwable> reentrancyErrors = new CopyOnWriteArrayList<>();
+
+        // Uninstalling when nothing is installed must be a clean no-op
+        Prism.uninstallLogging();
+        assertThat(Prism.setLogCallback(null)).isNull();
+
+        try {
+            Prism.setLogCallback((level, source, message) -> {
+                if ("reenter".equals(source)) {
+                    for (Runnable illegal : List.<Runnable>of(
+                            () -> Prism.log(LogLevel.INFO, "nested", "bad"),
+                            Prism::flushLog,
+                            () -> Prism.setLogCallback(null),
+                            Prism::uninstallLogging
+                    )) {
+                        try {
+                            illegal.run();
+                        } catch (Throwable t) {
+                            reentrancyErrors.add(t);
+                        }
+                    }
+                    return;
+                }
+                if ("throw".equals(source)) {
+                    throw new RuntimeException("simulated callback failure");
+                }
+                if ("after".equals(source)) {
+                    delivered.incrementAndGet();
+                }
+            });
+
+            Prism.log(LogLevel.INFO, "reenter", "check reentrancy");
+            Prism.log(LogLevel.INFO, "throw", "check exception isolation");
+            Prism.log(LogLevel.INFO, "after", "still delivered");
+            Prism.flushLog();
+
+            assertThat(reentrancyErrors).hasSize(4)
+                    .allSatisfy(t -> assertThat(t).isInstanceOf(IllegalStateException.class));
+            assertThat(delivered.get()).isEqualTo(1);
+        } finally {
+            Prism.uninstallLogging();
+            Prism.setLogLevel(previousLevel);
+        }
+    }
+
+    @Test
+    void testAvailabilityDispatcherCoalescingExceptionIsolationAndExecutorRecovery() throws Exception {
+        // 1. Built-in dispatcher: coalescing + exception isolation
+        CountDownLatch enteredFirst = new CountDownLatch(1);
+        CountDownLatch releaseFirst = new CountDownLatch(1);
+        CountDownLatch receivedFinal = new CountDownLatch(1);
+        List<String> observed = new CopyOnWriteArrayList<>();
+
+        AvailabilityDispatcher dispatcher = new AvailabilityDispatcher(null);
+        try {
+            dispatcher.submitBaseline(() -> {
+                throw new RuntimeException("baseline failure should not kill dispatcher");
+            });
+            AvailabilityListener listener = (id, name, avail) -> {
+                observed.add(name + ":" + avail);
+                if ("first".equals(name)) {
+                    enteredFirst.countDown();
+                    try {
+                        releaseFirst.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                    throw new RuntimeException("listener failure should not kill dispatcher");
+                }
+                if ("coalesced".equals(name) && !avail) {
+                    receivedFinal.countDown();
+                }
+            };
+
+            dispatcher.submitAvailability(listener, BackendId.of(1L), "first", true);
+            assertThat(enteredFirst.await(5, TimeUnit.SECONDS)).isTrue();
+
+            // Queue multiple transitions for the same BackendId while dispatcher is busy:
+            // they must coalesce to the latest state (false).
+            BackendId coalescedId = BackendId.of(2L);
+            dispatcher.submitAvailability(listener, coalescedId, "coalesced", true);
+            dispatcher.submitAvailability(listener, coalescedId, "coalesced", false);
+            dispatcher.submitAvailability(listener, coalescedId, "coalesced", true);
+            dispatcher.submitAvailability(listener, coalescedId, "coalesced", false);
+            releaseFirst.countDown();
+
+            assertThat(receivedFinal.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(observed).containsExactly("first:true", "coalesced:false");
+        } finally {
+            dispatcher.close();
+        }
+
+        // 2. External executor: RejectedExecutionException resets drainScheduled so later events run
+        AtomicBoolean rejectNext = new AtomicBoolean(true);
+        CountDownLatch recovered = new CountDownLatch(1);
+        Executor flakyExecutor = command -> {
+            if (rejectNext.compareAndSet(true, false)) {
+                throw new RejectedExecutionException("transient rejection");
+            }
+            command.run();
+        };
+
+        AvailabilityDispatcher externalDispatcher = new AvailabilityDispatcher(flakyExecutor);
+        try {
+            AvailabilityListener listener = (id, name, avail) -> {
+                if (avail) {
+                    recovered.countDown();
+                }
+            };
+            externalDispatcher.submitAvailability(listener, BackendId.of(10L), "dropped-or-queued", false);
+            externalDispatcher.submitAvailability(listener, BackendId.of(10L), "recovered", true);
+            assertThat(recovered.await(2, TimeUnit.SECONDS)).isTrue();
+        } finally {
+            externalDispatcher.close();
         }
     }
 

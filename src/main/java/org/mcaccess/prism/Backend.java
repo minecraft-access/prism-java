@@ -59,19 +59,23 @@ public final class Backend implements AutoCloseable {
         }
         NativeUtils.ensureLoaded();
 
-        if (!alreadyInitialized) {
-            int res = PrismNative.prismBackendInitialize(handle);
-            if (res != PrismError.OK.code() && res != PrismError.ALREADY_INITIALIZED.code()) {
-                PrismNative.prismBackendFree(handle);
-                PrismException.throwIfError(res);
-            }
-        }
-
+        boolean freed = false;
         try {
+            if (!alreadyInitialized) {
+                int res = PrismNative.prismBackendInitialize(handle);
+                if (res != PrismError.OK.code() && res != PrismError.ALREADY_INITIALIZED.code()) {
+                    freed = true;
+                    PrismNative.prismBackendFree(handle);
+                    PrismException.throwIfError(res);
+                }
+            }
+
             this.handle = handle;
             this.cleanable = NativeUtils.CLEANER.register(this, new NativeState(handle));
         } catch (Throwable t) {
-            PrismNative.prismBackendFree(handle);
+            if (!freed) {
+                PrismNative.prismBackendFree(handle);
+            }
             throw t;
         }
     }
@@ -88,6 +92,7 @@ public final class Backend implements AutoCloseable {
             MemorySegment namePtr = PrismNative.prismBackendName(handle);
             return NativeUtils.readCString(namePtr);
         } finally {
+            Reference.reachabilityFence(this);
             lock.unlock();
         }
     }
@@ -107,6 +112,7 @@ public final class Backend implements AutoCloseable {
             long features = PrismNative.prismBackendGetFeatures(handle);
             return BackendFeatures.fromBits(features);
         } finally {
+            Reference.reachabilityFence(this);
             lock.unlock();
         }
     }
@@ -128,6 +134,7 @@ public final class Backend implements AutoCloseable {
                 PrismException.throwIfError(res);
             }
         } finally {
+            Reference.reachabilityFence(this);
             lock.unlock();
         }
     }
@@ -226,6 +233,7 @@ public final class Backend implements AutoCloseable {
                 PrismException.throwIfError(res);
             }
         } finally {
+            Reference.reachabilityFence(this);
             lock.unlock();
         }
     }
@@ -280,6 +288,7 @@ public final class Backend implements AutoCloseable {
                 PrismException.throwIfError(res);
             }
         } finally {
+            Reference.reachabilityFence(this);
             lock.unlock();
         }
     }
@@ -301,6 +310,7 @@ public final class Backend implements AutoCloseable {
                 PrismException.throwIfError(res);
             }
         } finally {
+            Reference.reachabilityFence(this);
             lock.unlock();
         }
     }
@@ -324,6 +334,7 @@ public final class Backend implements AutoCloseable {
             int res = PrismNative.prismBackendStop(handle);
             PrismException.throwIfError(res);
         } finally {
+            Reference.reachabilityFence(this);
             lock.unlock();
         }
     }
@@ -338,6 +349,7 @@ public final class Backend implements AutoCloseable {
             int res = PrismNative.prismBackendPause(handle);
             PrismException.throwIfError(res);
         } finally {
+            Reference.reachabilityFence(this);
             lock.unlock();
         }
     }
@@ -352,6 +364,7 @@ public final class Backend implements AutoCloseable {
             int res = PrismNative.prismBackendResume(handle);
             PrismException.throwIfError(res);
         } finally {
+            Reference.reachabilityFence(this);
             lock.unlock();
         }
     }
@@ -372,6 +385,7 @@ public final class Backend implements AutoCloseable {
                 return outSpeaking.get(PrismNative.C_BOOL, 0);
             }
         } finally {
+            Reference.reachabilityFence(this);
             lock.unlock();
         }
     }
@@ -391,6 +405,7 @@ public final class Backend implements AutoCloseable {
             int res = PrismNative.prismBackendSetVolume(handle, volume);
             PrismException.throwIfError(res);
         } finally {
+            Reference.reachabilityFence(this);
             lock.unlock();
         }
     }
@@ -411,6 +426,7 @@ public final class Backend implements AutoCloseable {
                 return outVolume.get(PrismNative.C_FLOAT, 0);
             }
         } finally {
+            Reference.reachabilityFence(this);
             lock.unlock();
         }
     }
@@ -430,6 +446,7 @@ public final class Backend implements AutoCloseable {
             int res = PrismNative.prismBackendSetRate(handle, rate);
             PrismException.throwIfError(res);
         } finally {
+            Reference.reachabilityFence(this);
             lock.unlock();
         }
     }
@@ -450,6 +467,7 @@ public final class Backend implements AutoCloseable {
                 return outRate.get(PrismNative.C_FLOAT, 0);
             }
         } finally {
+            Reference.reachabilityFence(this);
             lock.unlock();
         }
     }
@@ -469,6 +487,7 @@ public final class Backend implements AutoCloseable {
             int res = PrismNative.prismBackendSetPitch(handle, pitch);
             PrismException.throwIfError(res);
         } finally {
+            Reference.reachabilityFence(this);
             lock.unlock();
         }
     }
@@ -489,6 +508,7 @@ public final class Backend implements AutoCloseable {
                 return outPitch.get(PrismNative.C_FLOAT, 0);
             }
         } finally {
+            Reference.reachabilityFence(this);
             lock.unlock();
         }
     }
@@ -503,6 +523,7 @@ public final class Backend implements AutoCloseable {
             int res = PrismNative.prismBackendRefreshVoices(handle);
             PrismException.throwIfError(res);
         } finally {
+            Reference.reachabilityFence(this);
             lock.unlock();
         }
     }
@@ -523,6 +544,7 @@ public final class Backend implements AutoCloseable {
                 return Math.toIntExact(PrismNative.readSizeT(outCount, 0));
             }
         } finally {
+            Reference.reachabilityFence(this);
             lock.unlock();
         }
     }
@@ -546,6 +568,7 @@ public final class Backend implements AutoCloseable {
                 return NativeUtils.readCString(ptr);
             }
         } finally {
+            Reference.reachabilityFence(this);
             lock.unlock();
         }
     }
@@ -569,6 +592,7 @@ public final class Backend implements AutoCloseable {
                 return NativeUtils.readCString(ptr);
             }
         } finally {
+            Reference.reachabilityFence(this);
             lock.unlock();
         }
     }
@@ -662,6 +686,7 @@ public final class Backend implements AutoCloseable {
             int res = PrismNative.prismBackendSetVoice(handle, nativeIndex);
             PrismException.throwIfError(res);
         } finally {
+            Reference.reachabilityFence(this);
             lock.unlock();
         }
     }
@@ -682,6 +707,7 @@ public final class Backend implements AutoCloseable {
                 return Math.toIntExact(PrismNative.readSizeT(outVoice, 0));
             }
         } finally {
+            Reference.reachabilityFence(this);
             lock.unlock();
         }
     }
@@ -702,6 +728,7 @@ public final class Backend implements AutoCloseable {
                 return Math.toIntExact(PrismNative.readSizeT(outChannels, 0));
             }
         } finally {
+            Reference.reachabilityFence(this);
             lock.unlock();
         }
     }
@@ -722,6 +749,7 @@ public final class Backend implements AutoCloseable {
                 return Math.toIntExact(PrismNative.readSizeT(outSampleRate, 0));
             }
         } finally {
+            Reference.reachabilityFence(this);
             lock.unlock();
         }
     }
@@ -742,6 +770,7 @@ public final class Backend implements AutoCloseable {
                 return Math.toIntExact(PrismNative.readSizeT(outBitDepth, 0));
             }
         } finally {
+            Reference.reachabilityFence(this);
             lock.unlock();
         }
     }

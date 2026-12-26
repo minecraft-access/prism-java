@@ -5,6 +5,7 @@ import org.mcaccess.prism.natives.PrismNative;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.ref.Cleaner;
+import java.lang.ref.Reference;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -233,6 +234,7 @@ public final class Context implements AutoCloseable {
             checkClosed();
             return Math.toIntExact(PrismNative.prismRegistryCount(handle));
         } finally {
+            Reference.reachabilityFence(this);
             lock.readLock().unlock();
         }
     }
@@ -253,6 +255,7 @@ public final class Context implements AutoCloseable {
             }
             return List.copyOf(ids);
         } finally {
+            Reference.reachabilityFence(this);
             lock.readLock().unlock();
         }
     }
@@ -278,6 +281,7 @@ public final class Context implements AutoCloseable {
             }
             return List.copyOf(infos);
         } finally {
+            Reference.reachabilityFence(this);
             lock.readLock().unlock();
         }
     }
@@ -302,6 +306,7 @@ public final class Context implements AutoCloseable {
             }
             return BackendId.of(id);
         } finally {
+            Reference.reachabilityFence(this);
             lock.readLock().unlock();
         }
     }
@@ -337,6 +342,7 @@ public final class Context implements AutoCloseable {
                 return id == 0L ? Optional.empty() : Optional.of(BackendId.of(id));
             }
         } finally {
+            Reference.reachabilityFence(this);
             lock.readLock().unlock();
         }
     }
@@ -369,6 +375,7 @@ public final class Context implements AutoCloseable {
             }
             return Optional.of(NativeUtils.readCString(ptr));
         } finally {
+            Reference.reachabilityFence(this);
             lock.readLock().unlock();
         }
     }
@@ -398,6 +405,7 @@ public final class Context implements AutoCloseable {
             int priority = PrismNative.prismRegistryPriority(handle, id.id());
             return priority < 0 ? OptionalInt.empty() : OptionalInt.of(priority);
         } finally {
+            Reference.reachabilityFence(this);
             lock.readLock().unlock();
         }
     }
@@ -415,6 +423,7 @@ public final class Context implements AutoCloseable {
             Objects.requireNonNull(id, "id must not be null");
             return PrismNative.prismRegistryExists(handle, id.id());
         } finally {
+            Reference.reachabilityFence(this);
             lock.readLock().unlock();
         }
     }
@@ -446,6 +455,7 @@ public final class Context implements AutoCloseable {
                 PrismNative.prismBackendFree(candidate);
             }
         } finally {
+            Reference.reachabilityFence(this);
             lock.readLock().unlock();
         }
     }
@@ -466,6 +476,7 @@ public final class Context implements AutoCloseable {
             Objects.requireNonNull(id, "id must not be null");
             ptr = PrismNative.prismRegistryGet(handle, id.id());
         } finally {
+            Reference.reachabilityFence(this);
             lock.readLock().unlock();
         }
         if (NativeUtils.isNull(ptr)) {
@@ -491,6 +502,7 @@ public final class Context implements AutoCloseable {
             }
             ptr = PrismNative.prismRegistryCreate(handle, id.id());
         } finally {
+            Reference.reachabilityFence(this);
             lock.readLock().unlock();
         }
         if (NativeUtils.isNull(ptr)) {
@@ -511,6 +523,7 @@ public final class Context implements AutoCloseable {
             checkClosed();
             ptr = PrismNative.prismRegistryCreateBest(handle);
         } finally {
+            Reference.reachabilityFence(this);
             lock.readLock().unlock();
         }
         if (NativeUtils.isNull(ptr)) {
@@ -536,6 +549,7 @@ public final class Context implements AutoCloseable {
             }
             ptr = PrismNative.prismRegistryAcquire(handle, id.id());
         } finally {
+            Reference.reachabilityFence(this);
             lock.readLock().unlock();
         }
         if (NativeUtils.isNull(ptr)) {
@@ -556,6 +570,7 @@ public final class Context implements AutoCloseable {
             checkClosed();
             ptr = PrismNative.prismRegistryAcquireBest(handle);
         } finally {
+            Reference.reachabilityFence(this);
             lock.readLock().unlock();
         }
         if (NativeUtils.isNull(ptr)) {
@@ -574,6 +589,7 @@ public final class Context implements AutoCloseable {
             checkClosed();
             PrismNative.prismAvailabilityPollPause(handle);
         } finally {
+            Reference.reachabilityFence(this);
             lock.readLock().unlock();
         }
     }
@@ -588,6 +604,7 @@ public final class Context implements AutoCloseable {
             checkClosed();
             PrismNative.prismAvailabilityPollResume(handle);
         } finally {
+            Reference.reachabilityFence(this);
             lock.readLock().unlock();
         }
     }

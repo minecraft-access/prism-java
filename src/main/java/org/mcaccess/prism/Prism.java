@@ -16,7 +16,9 @@ import java.util.Objects;
  */
 public final class Prism {
     private static final Object LOG_LOCK = new Object();
+    private static final Object DELIVERY_LOCK = new Object();
     private static volatile LogCallback logCallback;
+    private static volatile Thread logDeliveryThread;
     private static boolean javaHandlerInstalled = false;
     private static boolean shutdownHookRegistered = false;
     private static MemorySegment logStub;
@@ -135,7 +137,9 @@ public final class Prism {
      * log handler (such as the {@code PRISM_LOG} stderr handler).
      * <p>
      * Messages are delivered on PRISM's internal logging thread. Callbacks should return
-     * quickly and must not call {@link #log(LogLevel, String, String)} or {@link #flushLog()}.
+     * quickly and must not call any {@code Prism} logging methods ({@link #log(LogLevel, String, String)},
+     * {@link #flushLog()}, {@link #setLogCallback(LogCallback)}, {@link #installSystemLogger()},
+     * or {@link #uninstallLogging()}).
      * <p>
      * Note that native PRISM evaluates the {@code PRISM_LOG} environment variable lazily on the
      * first {@link Context} initialization; when combining {@code PRISM_LOG} with a Java log
@@ -145,6 +149,7 @@ public final class Prism {
      * @return the previously registered Java {@link LogCallback}, or {@code null} if none was set
      */
     public static LogCallback setLogCallback(LogCallback callback) {
+        checkNotOnLogDeliveryThread();
         NativeUtils.ensureLoaded();
         synchronized (LOG_LOCK) {
             LogCallback previousJava = logCallback;
@@ -209,6 +214,7 @@ public final class Prism {
      * queued messages, and restores the previously installed native PRISM log handler.
      */
     public static void uninstallLogging() {
+        checkNotOnLogDeliveryThread();
         NativeUtils.ensureLoaded();
         synchronized (LOG_LOCK) {
             uninstallJavaHandlerLocked();
@@ -223,6 +229,7 @@ public final class Prism {
      * @param message log message text (must be non-empty without NUL characters)
      */
     public static void log(LogLevel level, String source, String message) {
+        checkNotOnLogDeliveryThread();
         Objects.requireNonNull(level, "level must not be null");
         if (level == LogLevel.NONE) {
             throw new PrismException.InvalidParam("Log level must not be NONE");
@@ -242,26 +249,40 @@ public final class Prism {
      * active log handler. Must not be called from within a {@link LogCallback}.
      */
     public static void flushLog() {
+        checkNotOnLogDeliveryThread();
         NativeUtils.ensureLoaded();
         PrismNative.prismLogFlush();
+    }
+
+    private static void checkNotOnLogDeliveryThread() {
+        if (Thread.currentThread() == logDeliveryThread) {
+            throw new IllegalStateException("PRISM logging methods must not be called from within a LogCallback");
+        }
     }
 
     private static void ensureLogStubLocked() {
         if (logStub == null) {
             logStub = PrismNative.allocateLogCallback((userdata, level, sourcePtr, messagePtr) -> {
-                LogCallback cb = logCallback;
-                if (cb != null) {
-                    try {
-                        cb.onLog(
-                                LogLevel.fromLevel(level),
-                                NativeUtils.readCString(sourcePtr),
-                                NativeUtils.readCString(messagePtr)
-                        );
-                    } catch (Throwable t) {
-                        // Never allow exceptions to escape an FFM upcall stub or call back into prism_log.
-                        System.err.println("[prism-java] Uncaught exception in LogCallback: " + t);
-                        t.printStackTrace(System.err);
+                logDeliveryThread = Thread.currentThread();
+                try {
+                    synchronized (DELIVERY_LOCK) {
+                        LogCallback cb = logCallback;
+                        if (cb != null) {
+                            try {
+                                cb.onLog(
+                                        LogLevel.fromLevel(level),
+                                        NativeUtils.readCString(sourcePtr),
+                                        NativeUtils.readCString(messagePtr)
+                                );
+                            } catch (Throwable t) {
+                                // Never allow exceptions to escape an FFM upcall stub or call back into prism_log.
+                                System.err.println("[prism-java] Uncaught exception in LogCallback: " + t);
+                                t.printStackTrace(System.err);
+                            }
+                        }
                     }
+                } finally {
+                    logDeliveryThread = null;
                 }
             }, Arena.global());
         }
@@ -288,16 +309,31 @@ public final class Prism {
         // Flush pending deliveries before swapping back to the previous native handler so
         // messages queued under the Java handler are delivered cleanly before teardown.
         PrismNative.prismLogFlush();
+        // Clear the Java callback before swapping the native handler so any record already
+        // snapshotted by PRISM's logging thread becomes a no-op.
+        logCallback = null;
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment restored = arena.allocate(PrismNative.PRISM_LOG_HANDLER_LAYOUT);
             restored.set(PrismNative.C_POINTER, PrismNative.LOG_HANDLER_FN_OFFSET, savedNativeLogFn);
             restored.set(PrismNative.C_POINTER, PrismNative.LOG_HANDLER_USERDATA_OFFSET, savedNativeLogUserdata);
-            PrismNative.prismSetLogHandler(arena, restored);
+            MemorySegment prevNative = PrismNative.prismSetLogHandler(arena, restored);
+            MemorySegment prevFn = prevNative.get(PrismNative.C_POINTER, PrismNative.LOG_HANDLER_FN_OFFSET);
+            // If native PRISM (e.g. PRISM_LOG during first prism_init) or external native code
+            // already replaced logStub, preserve that handler instead of clobbering it.
+            if (prevFn.address() != logStub.address()) {
+                MemorySegment prevUserdata = prevNative.get(PrismNative.C_POINTER, PrismNative.LOG_HANDLER_USERDATA_OFFSET);
+                restored.set(PrismNative.C_POINTER, PrismNative.LOG_HANDLER_FN_OFFSET, prevFn);
+                restored.set(PrismNative.C_POINTER, PrismNative.LOG_HANDLER_USERDATA_OFFSET, prevUserdata);
+                PrismNative.prismSetLogHandler(arena, restored);
+            }
+        }
+        // Wait for any in-flight Java callback invocation that started between flush and clear.
+        synchronized (DELIVERY_LOCK) {
+            // Barrier only.
         }
         savedNativeLogFn = MemorySegment.NULL;
         savedNativeLogUserdata = MemorySegment.NULL;
         javaHandlerInstalled = false;
-        logCallback = null;
     }
 
     private static System.Logger.Level toSystemLogLevel(LogLevel level) {

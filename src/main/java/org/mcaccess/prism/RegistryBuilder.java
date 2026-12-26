@@ -8,6 +8,7 @@ import java.lang.foreign.ValueLayout;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.ref.Cleaner;
+import java.lang.ref.Reference;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
@@ -241,6 +242,8 @@ public final class RegistryBuilder implements AutoCloseable {
             CustomRegistration registration = new CustomRegistration(factory);
             LIVE_REGISTRATIONS.put(regId, registration);
 
+            long assignedId;
+            boolean registered = false;
             try (Arena callArena = Arena.ofConfined()) {
                 // Allocate the vtable struct in callArena (not registration.arena) because PRISM copies
                 // the struct by value and may invoke userdata_free synchronously on failure during this call.
@@ -266,16 +269,20 @@ public final class RegistryBuilder implements AutoCloseable {
                     }
                     PrismException.throwIfError(res);
                 }
-
-                return BackendId.of(outId.get(PrismNative.C_UINT64, 0));
+                registered = true;
+                assignedId = outId.get(PrismNative.C_UINT64, 0);
             } catch (Throwable t) {
-                CustomRegistration leftover = LIVE_REGISTRATIONS.remove(regId);
-                if (leftover != null) {
-                    leftover.close();
+                if (!registered) {
+                    CustomRegistration leftover = LIVE_REGISTRATIONS.remove(regId);
+                    if (leftover != null) {
+                        leftover.close();
+                    }
                 }
                 throw t;
             }
+            return BackendId.of(assignedId);
         } finally {
+            Reference.reachabilityFence(this);
             lock.writeLock().unlock();
         }
     }
@@ -324,6 +331,7 @@ public final class RegistryBuilder implements AutoCloseable {
                 return Math.toIntExact(PrismNative.readSizeT(outCount, 0));
             }
         } finally {
+            Reference.reachabilityFence(this);
             lock.writeLock().unlock();
         }
     }
@@ -346,6 +354,7 @@ public final class RegistryBuilder implements AutoCloseable {
             }
             return new Registry(registryPtr);
         } finally {
+            Reference.reachabilityFence(this);
             lock.writeLock().unlock();
         }
     }
@@ -616,30 +625,35 @@ public final class RegistryBuilder implements AutoCloseable {
             return runGuarded("speakToMemory", () -> {
                 CustomBackend backend = requireInstance(instancePtr).backend;
                 String text = NativeUtils.readCString(textPtr);
-                AtomicBoolean active = new AtomicBoolean(true);
+                Object callbackLock = new Object();
+                boolean[] active = {true};
                 try {
                     backend.speakToMemory(text, (samples, channels, sampleRate) -> {
-                        if (!active.get()) {
-                            throw new IllegalStateException(
-                                    "AudioCallback must not be invoked after CustomBackend.speakToMemory() has returned"
-                            );
-                        }
-                        Objects.requireNonNull(samples, "samples must not be null");
-                        if (channels <= 0) {
-                            throw new PrismException.InvalidAudioFormat("channels must be positive: " + channels);
-                        }
-                        if (sampleRate <= 0) {
-                            throw new PrismException.InvalidAudioFormat("sampleRate must be positive: " + sampleRate);
-                        }
-                        try (Arena sampleArena = Arena.ofConfined()) {
-                            MemorySegment buf = samples.length == 0
-                                    ? MemorySegment.NULL
-                                    : sampleArena.allocateFrom(ValueLayout.JAVA_FLOAT, samples);
-                            PrismNative.invokeAudioCallback(callbackPtr, userdataPtr, buf, samples.length, channels, sampleRate);
+                        synchronized (callbackLock) {
+                            if (!active[0]) {
+                                throw new IllegalStateException(
+                                        "AudioCallback must not be invoked after CustomBackend.speakToMemory() has returned"
+                                );
+                            }
+                            Objects.requireNonNull(samples, "samples must not be null");
+                            if (channels <= 0) {
+                                throw new PrismException.InvalidAudioFormat("channels must be positive: " + channels);
+                            }
+                            if (sampleRate <= 0) {
+                                throw new PrismException.InvalidAudioFormat("sampleRate must be positive: " + sampleRate);
+                            }
+                            try (Arena sampleArena = Arena.ofConfined()) {
+                                MemorySegment buf = samples.length == 0
+                                        ? MemorySegment.NULL
+                                        : sampleArena.allocateFrom(ValueLayout.JAVA_FLOAT, samples);
+                                PrismNative.invokeAudioCallback(callbackPtr, userdataPtr, buf, samples.length, channels, sampleRate);
+                            }
                         }
                     });
                 } finally {
-                    active.set(false);
+                    synchronized (callbackLock) {
+                        active[0] = false;
+                    }
                 }
             });
         }

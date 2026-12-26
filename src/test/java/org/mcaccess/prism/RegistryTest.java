@@ -483,4 +483,83 @@ class RegistryTest {
             assertThat(backend.getVoiceName(2)).isEqualTo("ok");
         }
     }
+
+    @Test
+    void testCustomBackendFactoryFailureInitFailureNaNAndInvalidAudioFormat() {
+        AtomicBoolean initFailClosed = new AtomicBoolean(false);
+
+        class InitFailBackend implements CustomBackend {
+            @Override
+            public void initialize() {
+                throw new PrismException.BackendNotAvailable("unavailable");
+            }
+
+            @Override
+            public void speak(String text, boolean interrupt) {
+            }
+
+            @Override
+            public void close() {
+                initFailClosed.set(true);
+            }
+        }
+
+        class BadOutputsBackend implements CustomBackend {
+            @Override
+            public float getVolume() {
+                return Float.NaN;
+            }
+
+            @Override
+            public void speakToMemory(String text, AudioCallback callback) {
+                if ("bad-ch".equals(text)) {
+                    callback.onAudioData(new float[]{0.0f}, 0, 22050);
+                } else {
+                    callback.onAudioData(new float[]{0.0f}, 1, 0);
+                }
+            }
+        }
+
+        BackendId nullFactoryId;
+        BackendId throwingFactoryId;
+        BackendId initFailId;
+        BackendId badOutputsId;
+        Registry registry;
+        try (RegistryBuilder builder = new RegistryBuilder()) {
+            BackendFeatures explicit = BackendFeatures.of(BackendFeatures.BIT_REQUIRES_EXPLICIT_SELECTION);
+            nullFactoryId = builder.addBackend("Null Factory", 5, MinimalSpeakBackend.class, explicit, () -> null);
+            throwingFactoryId = builder.addBackend("Throwing Factory", 5, MinimalSpeakBackend.class, explicit, () -> {
+                throw new IllegalStateException("factory boom");
+            });
+            initFailId = builder.addBackend("Init Fail", 5, InitFailBackend.class, explicit, InitFailBackend::new);
+            badOutputsId = builder.addBackend("Bad Outputs", 5, BadOutputsBackend.class, explicit, BadOutputsBackend::new);
+            registry = builder.freeze();
+        }
+
+        try (registry; Context ctx = new Context(registry)) {
+            assertThatThrownBy(() -> ctx.create(nullFactoryId))
+                    .isInstanceOf(PrismException.Internal.class);
+            assertThatThrownBy(() -> ctx.create(throwingFactoryId))
+                    .isInstanceOf(PrismException.Internal.class);
+
+            assertThatThrownBy(() -> ctx.create(initFailId))
+                    .isInstanceOf(PrismException.BackendNotAvailable.class);
+            assertThat(initFailClosed.get()).isTrue();
+
+            try (Backend bad = ctx.create(badOutputsId)) {
+                assertThatThrownBy(bad::getVolume)
+                        .isInstanceOf(PrismException.BackendEnteredUndefinedState.class);
+                assertThatThrownBy(() -> bad.speakToMemory("bad-ch", (s, ch, sr) -> {}))
+                        .isInstanceOf(PrismException.InvalidAudioFormat.class);
+                assertThatThrownBy(() -> bad.speakToMemory("bad-sr", (s, ch, sr) -> {}))
+                        .isInstanceOf(PrismException.InvalidAudioFormat.class);
+            }
+        }
+
+        // Closing an unfrozen builder with custom backends cleans up registrations cleanly
+        try (RegistryBuilder unfrozen = new RegistryBuilder()) {
+            unfrozen.addBackend("Discarded Backend", 5, MinimalSpeakBackend.class);
+            assertThat(unfrozen.isFrozen()).isFalse();
+        }
+    }
 }

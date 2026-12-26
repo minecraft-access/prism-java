@@ -4,6 +4,7 @@ import org.mcaccess.prism.natives.PrismNative;
 
 import java.lang.foreign.MemorySegment;
 import java.lang.ref.Cleaner;
+import java.lang.ref.Reference;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Function;
@@ -59,6 +60,7 @@ public final class Registry implements AutoCloseable {
             }
             return action.apply(handle);
         } finally {
+            Reference.reachabilityFence(this);
             lock.readLock().unlock();
         }
     }
