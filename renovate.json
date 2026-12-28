@@ -1,39 +1,16 @@
 {
     "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-    "extends": [
-        "config:best-practices",
-        ":disableDependencyDashboard"
-    ],
-    "nix": {
-        "enabled": true
-    },
     "packageRules": [
         {
-            "description": "Weekly grouped dependencies",
+            "description": "Weekly grouped Maven dependencies",
             "matchManagers": [
-                "github-actions",
-                "maven",
-                "nix"
+                "maven"
             ],
+            "enabled": true,
             "schedule": [
                 "before 10am on sunday"
             ],
-            "groupName": "dependencies",
-            "reviewers": [
-                "BrailleBennett"
-            ]
-        },
-        {
-            "description": "Add BrailleBennett to be a reviewer on weekly lock file PRs",
-            "matchUpdateTypes": [
-                "lockFileMaintenance"
-            ],
-            "schedule": [
-                "before 10am on sunday"
-            ],
-            "reviewers": [
-                "BrailleBennett"
-            ]
+            "groupName": "maven dependencies"
         }
     ]
 }
