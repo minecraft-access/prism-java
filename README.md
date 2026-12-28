@@ -2,6 +2,12 @@
 
 Zero-dependency Java 25 (FFM) bindings for [PRISM](https://github.com/ethindp/prism) (*Platform-agnostic Reader Interface for Speech and Messages*), providing access to system screen readers, Braille displays, and speech synthesis engines.
 
+## Disclaimer
+
+These bindings are an AI generated proof of concept and are not currently intended for usage by general developers.
+Migrating to PRISM is an ongoing project for the Minecraft Access mod,
+ and this POC is an important step in ensuring that the Minecraft Access codebase is ready for human-reviewed bindings instead of purely AI coded ones.
+
 ## Requirements
 
 - **Java 25** or newer
